@@ -1,0 +1,421 @@
+//! Human CLI views. Keep transport payloads and JSON output separate.
+use crate::{Command, Event};
+use serde_json::Value;
+use std::{
+    env,
+    io::{self, IsTerminal},
+};
+use time::{OffsetDateTime, UtcOffset};
+use unicode_width::UnicodeWidthStr;
+
+struct Style(bool);
+
+impl Style {
+    fn for_stream(stream: impl IsTerminal) -> Self {
+        Self(
+            stream.is_terminal()
+                && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+                && env::var("TERM").as_deref() != Ok("dumb"),
+        )
+    }
+    fn paint(&self, code: &str, s: &str) -> String {
+        if self.0 {
+            format!("\x1b[{code}m{s}\x1b[0m")
+        } else {
+            s.to_owned()
+        }
+    }
+    fn title(&self, s: &str) -> String {
+        self.paint("1", s)
+    }
+    fn muted(&self, s: &str) -> String {
+        self.paint("2", s)
+    }
+    fn accent(&self, s: &str) -> String {
+        self.paint("1;36", s)
+    }
+    fn ok(&self, s: &str) -> String {
+        self.paint("1;32", s)
+    }
+    fn warn(&self, s: &str) -> String {
+        self.paint("1;33", s)
+    }
+}
+
+// Neutralize terminal controls in message bodies, paths and external diagnostics.
+fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c,'\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                '�'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+fn text(v: &Value) -> String {
+    clean(v.as_str().unwrap_or("—"))
+}
+fn items(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+pub fn error(message: &str) -> String {
+    let style = Style::for_stream(io::stderr());
+    format!("{} {}", style.paint("1;31", "✗"), clean(message))
+}
+
+struct Report<'a> {
+    style: &'a Style,
+    lines: Vec<String>,
+    warnings: usize,
+}
+impl Report<'_> {
+    fn section(&mut self, name: &str, version: &Value) {
+        let suffix = version
+            .as_str()
+            .map(|v| v.strip_prefix("codex-cli ").unwrap_or(v))
+            .map(|v| format!("  {}", self.style.muted(&clean(v))))
+            .unwrap_or_default();
+        self.lines
+            .push(format!("\n  {}{suffix}", self.style.title(name)));
+    }
+    fn check(&mut self, label: &str, pass: bool, details: &str) {
+        let icon = if pass {
+            self.style.ok("✓")
+        } else {
+            self.warnings += 1;
+            self.style.warn("!")
+        };
+        let value = if pass {
+            details.to_string()
+        } else {
+            self.style.warn(details)
+        };
+        self.lines.push(format!("    {icon}  {label:<15} {value}"));
+    }
+    fn connection(&mut self, label: &str, connected: &Value, error: &Value) {
+        let pass = connected == true;
+        self.check(label, pass, if pass { "Connected" } else { "Unreachable" });
+        if let Some(err) = error.as_str().filter(|_| !pass) {
+            self.lines
+                .push(format!("       ↳ {}", self.style.muted(&clean(err))));
+        }
+    }
+    fn installed(&mut self, label: &str, pass: &Value) {
+        self.check(
+            label,
+            pass == true,
+            if pass == true {
+                "Configured"
+            } else {
+                "Missing or changed"
+            },
+        );
+    }
+}
+
+fn doctor(v: &Value, s: &Style) -> String {
+    let mut r = Report {
+        style: s,
+        lines: vec![],
+        warnings: 0,
+    };
+    r.section("Local", &Value::Null);
+    r.connection("Daemon", &v["daemon_reachable"], &v["daemon_error"]);
+    let unit = &v["systemd"];
+    if unit["active"].is_null() && unit["enabled"].is_null() {
+        r.lines.push(format!(
+            "    {}  {:<15} {}",
+            s.muted("·"),
+            "systemd",
+            "Unavailable here"
+        ));
+    } else {
+        let running = unit["active"] == "active";
+        let enabled = unit["enabled"] == "enabled";
+        let status = format!("{}  ·  {}", text(&unit["active"]), text(&unit["enabled"]));
+        if unit["active"] == "inactive" && !enabled && v["daemon_reachable"] == true {
+            r.lines
+                .push(format!("    {}  {:<15} {status}", s.muted("·"), "systemd"));
+        } else {
+            r.check("systemd", running && enabled, &status);
+        }
+    }
+    let readable = v["database_readable"] == true;
+    r.check(
+        "Database",
+        readable,
+        if readable {
+            "Readable"
+        } else {
+            "Cannot read database"
+        },
+    );
+    let private = v["state_private"] == true;
+    r.check(
+        "State folder",
+        private,
+        if private {
+            "Private"
+        } else {
+            "Check directory and permissions"
+        },
+    );
+    r.installed("Shared skill", &v["skill"]);
+    let codex = &v["codex"];
+    r.section("Codex", &codex["version"]);
+    if codex["version"].is_null() {
+        r.check("CLI", false, "Unavailable");
+    }
+    r.installed("MCP", &codex["mcp"]);
+    r.connection(
+        "App Server",
+        &codex["socket_reachable"],
+        &codex["socket_error"],
+    );
+    let agy = &v["agy"];
+    r.section("Antigravity", &agy["version"]);
+    if agy["version"].is_null() {
+        r.check("CLI", false, "Unavailable");
+    }
+    r.installed("Hooks", &agy["hooks"]);
+    let summary = match r.warnings {
+        0 => s.ok("✓ All checks passed"),
+        1 => s.warn("! 1 issue"),
+        n => s.warn(&format!("! {n} issues")),
+    };
+    let mut lines = vec![format!(
+        "  {}  {}    {summary}",
+        s.accent("Consortium"),
+        s.muted(&format!("v{}", text(&v["version"])))
+    )];
+    lines.extend(r.lines);
+    if r.warnings > 0 {
+        let before = lines.len();
+        if v["daemon_reachable"] != true {
+            let hint = if unit["active"] == "active" || unit["active"].is_null() {
+                "Check socket access in a regular terminal."
+            } else if unit["enabled"] == "enabled" {
+                "Inspect the service with systemctl --user status cstm.service."
+            } else {
+                "Start the local worker with cstm daemon start."
+            };
+            lines.push(format!("  {hint}"));
+        }
+        if codex["socket_reachable"] != true {
+            lines.push("  Check the Codex App Server and CSTM_CODEX_SOCKET.".into());
+        }
+        if v["skill"] != true || codex["mcp"] != true || agy["hooks"] != true {
+            lines.push(format!(
+                "  Review integration options with {}.",
+                s.accent("cstm setup --help")
+            ));
+        }
+        if lines.len() > before {
+            lines.insert(before, String::new());
+        }
+    }
+    lines.push(format!("\n  {}  {}", s.muted("Binary"), text(&v["binary"])));
+    lines.push(format!("  {}   {}", s.muted("State"), text(&v["state"])));
+    lines.join("\n")
+}
+
+fn roster(v: &Value, members: bool, s: &Style) -> String {
+    let rows = items(v);
+    let (heading, key, prefix) = if members {
+        ("Members", "alias", "@")
+    } else {
+        ("Consortia", "name", "")
+    };
+    if rows.is_empty() {
+        return if members {
+            "No participants yet.".into()
+        } else {
+            "No consortia yet. Create one with cstm create NAME.".into()
+        };
+    }
+    let width = rows
+        .iter()
+        .map(|r| text(&r[key]).width())
+        .max()
+        .unwrap_or_default()
+        .min(32);
+    let mut lines = vec![format!(
+        "  {}  {}",
+        s.title(heading),
+        s.muted(&rows.len().to_string())
+    )];
+    for row in rows {
+        let name = text(&row[key]);
+        let pad = " ".repeat(width.saturating_sub(name.width()));
+        let detail = if members {
+            text(&row["harness"])
+        } else {
+            let n = &row["members"];
+            format!("{n} {}", if n == 1 { "member" } else { "members" })
+        };
+        lines.push(format!(
+            "    {}{pad}   {detail}",
+            s.accent(&format!("{prefix}{name}"))
+        ));
+    }
+    lines.join("\n")
+}
+
+fn timestamp(v: &Value) -> String {
+    let Some(utc) = v
+        .as_i64()
+        .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
+    else {
+        return "—".into();
+    };
+    let local = UtcOffset::local_offset_at(utc).ok();
+    let t = utc.to_offset(local.unwrap_or(UtcOffset::UTC));
+    format!(
+        "{} {:02}:{:02}{}",
+        t.date(),
+        t.hour(),
+        t.minute(),
+        if local.is_some() { "" } else { " UTC" }
+    )
+}
+
+fn messages(v: &Value, s: &Style, heading: &str) -> String {
+    let rows = items(v);
+    if rows.is_empty() {
+        return format!("  {heading}  ·  No messages yet.");
+    }
+    let mut lines = vec![format!(
+        "  {}  {}",
+        s.title(heading),
+        s.muted(&rows.len().to_string())
+    )];
+    for row in rows {
+        let source = text(&row["from"]);
+        let route = match row["kind"].as_str() {
+            Some("member.joined") => format!("+ @{source} joined"),
+            Some("member.left") => format!("− @{source} left"),
+            Some("member.renamed") => format!("@{source} renamed to @{}", text(&row["body"])),
+            _ => format!("@{source} → @{}", text(&row["to"])),
+        };
+        let state = match row["state"].as_str() {
+            Some("submitted") => s.ok("✓ Submitted"),
+            Some("pending") => s.warn("○ Pending"),
+            Some("sending") => s.accent("↗ Sending"),
+            Some("unknown") => s.warn("? Receipt unknown"),
+            Some("quiet") => s.muted("Inbox only"),
+            Some("cancelled") => s.muted("× Cancelled"),
+            _ => s.muted(&text(&row["state"])),
+        };
+        let reply = row["reply_to"]
+            .as_i64()
+            .map(|id| format!("  ↳ #{id}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "\n  {}  {}{reply}  ·  {}  ·  {state}",
+            s.accent(&format!("#{}", row["id"])),
+            s.title(&route),
+            s.muted(&timestamp(&row["created"]))
+        ));
+        if row["kind"] == "dm" {
+            for line in row["body"].as_str().unwrap_or_default().lines() {
+                lines.push(format!("    {} {}", s.muted("│"), clean(line)));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn render(command: &Command, v: &Value) -> String {
+    use Command::*;
+    let s = Style::for_stream(io::stdout());
+    let ok = s.ok("✓");
+    match command {
+        Doctor => doctor(v, &s),
+        List => roster(v, false, &s),
+        Members => roster(v, true, &s),
+        Inbox => messages(v, &s, "Inbox"),
+        History { alias } => messages(v, &s, &format!("History with @{}", clean(alias))),
+        Create { .. } => format!("{ok} Created {}", s.accent(&text(&v["created"]))),
+        Delete { .. } => format!("{ok} Deleted {}", text(&v["deleted"])),
+        Join { .. } => format!(
+            "{ok} Joined {} as @{}",
+            s.accent(&text(&v["joined"])),
+            text(&v["alias"])
+        ),
+        Leave => format!("{ok} Left as @{}", text(&v["left"])),
+        Remove { name, .. } => format!("{ok} Removed @{} from {}", text(&v["left"]), clean(name)),
+        Rename { .. } => format!("{ok} Renamed to @{}", text(&v["alias"])),
+        Whoami => format!(
+            "  {}  ·  {}\n  {}",
+            s.accent(&format!("@{}", text(&v["alias"]))),
+            s.title(&text(&v["consortium"])),
+            s.muted(&text(&v["session"]))
+        ),
+        Send { .. } | Reply { .. } => format!(
+            "{} Queued #{} for @{}",
+            s.accent("↗"),
+            v["id"],
+            text(&v["to"])
+        ),
+        Events { .. } => {
+            let mut lines = vec![s.title("  Wake on membership events")];
+            for event in [Event::Joined, Event::Left, Event::Renamed] {
+                let name = event.name();
+                let status = if items(&v["wake_on"]).iter().any(|e| e == name) {
+                    s.ok("✓ Wake")
+                } else {
+                    s.muted("· Inbox only")
+                };
+                lines.push(format!("    {name:<18} {status}"));
+            }
+            lines.join("\n")
+        }
+        Daemon { .. } => {
+            if v["running"] == true {
+                s.ok("● Daemon running")
+            } else {
+                "○ Daemon stopped".into()
+            }
+        }
+        Install | Setup { .. } => {
+            let mut lines = vec![format!("{ok} Shared skill  {}", text(&v["skill"]))];
+            for (key, label) in [
+                ("codex_mcp", "Codex MCP configured"),
+                ("agy_hooks", "Antigravity hooks configured"),
+                ("service_requested", "User service enabled and running"),
+            ] {
+                if v[key] == true {
+                    lines.push(format!("{ok} {label}"));
+                }
+            }
+            lines.join("\n")
+        }
+        Uninstall => {
+            let names = |key: &str| {
+                items(&v[key])
+                    .iter()
+                    .map(text)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut lines = vec![];
+            if !items(&v["unregistered"]).is_empty() {
+                lines.push(format!("{ok} Unregistered {}", names("unregistered")));
+            }
+            if !items(&v["preserved_modified"]).is_empty() {
+                lines.push(format!(
+                    "{} Kept modified entries: {}",
+                    s.warn("!"),
+                    names("preserved_modified")
+                ));
+            }
+            lines.push("  Binary and local data preserved.".into());
+            lines.join("\n")
+        }
+        Mcp | Acp | Adapter { .. } | Hook { .. } => {
+            unreachable!("protocol output is handled directly")
+        }
+    }
+}

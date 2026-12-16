@@ -41,13 +41,28 @@ cstm reply 2 'src/store.rs를 확인해 주세요.'
 
 ## 설치 관리
 
-- `cstm doctor`를 일반 터미널에서 실행하면 바이너리, 스킬, DB, 각 하네스 설정, systemd와 소켓 연결 상태를 JSON으로 확인할 수 있습니다. 샌드박스에서 소켓 접근이 차단되면 데몬이 실행 중이어도 해당 환경에서 연결할 수 없다고 표시합니다.
+- `cstm doctor`를 일반 터미널에서 실행하면 바이너리, 스킬, DB, 각 하네스 설정, systemd와 소켓 연결 상태를 확인할 수 있습니다. 샌드박스에서 소켓 접근이 차단되면 데몬이 실행 중이어도 해당 환경에서 연결할 수 없다고 표시합니다.
 - 공통 스킬은 `~/.agents/skills/consortium/SKILL.md`에 설치합니다. `cstm install`은 스킬만 복사하는 기존 명령입니다. 버전 관리와 제거가 필요하면 처음부터 `setup`으로 설치하세요.
 - 업데이트하려면 같은 경로에 `cargo install --path . --locked --root "$HOME/.local"`을 다시 실행하고 `cstm setup --service`를 실행합니다. 기존 서비스가 실행 중이면 진행 중인 전달이 끝난 뒤 `systemctl --user restart cstm.service`로 새 바이너리를 적용합니다. MCP도 다음 하네스 실행에서 새 버전을 사용합니다.
-- 제거하려면 설치했던 계정과 환경에서 **먼저** `cstm uninstall`을 실행합니다. 설치 기록과 일치하는 사용자 서비스, MCP, Hook, 스킬만 등록 해제합니다. 사용자가 수정한 항목은 `preserved_modified`에서 확인하세요. 수동 데몬은 별도로 `cstm daemon stop`으로 종료합니다. 바이너리까지 제거하려면 `cargo uninstall --root "$HOME/.local" cstm`을 실행합니다. DB와 메시지는 남습니다.
+- 제거하려면 설치했던 계정과 환경에서 **먼저** `cstm uninstall`을 실행합니다. 설치 기록과 일치하는 사용자 서비스, MCP, Hook, 스킬만 등록 해제합니다. 사용자가 수정한 항목은 그대로 두고 목록에 표시합니다. JSON 출력에서는 `preserved_modified`에 해당 목록이 담깁니다. 수동 데몬은 별도로 `cstm daemon stop`으로 종료합니다. 바이너리까지 제거하려면 `cargo uninstall --root "$HOME/.local" cstm`을 실행합니다. DB와 메시지는 남습니다.
 - `setup`은 바이너리의 절대 경로를 사용합니다. 경로를 옮기려면 기존 위치에서 등록을 해제한 뒤 새 위치에서 설정하세요. 관리 기록은 상태 디렉터리의 `setup.json`에 저장합니다.
 
 새 명령마다 별도의 프로세스로 실행해도 세션 식별자가 같으면 기존 참여 관계가 유지됩니다. `--session 하네스:ID`, `CSTM_SESSION`, `CODEX_THREAD_ID` 순서로 식별자를 선택합니다. 자동 식별을 사용하려면 하네스가 실행하는 셸에서 호출하세요.
+
+## CLI 출력
+
+`cstm doctor`는 첫 줄에 점검 결과를 요약하고 로컬 서비스, Codex, Antigravity 순으로 상태를 표시합니다. `✓`는 정상, `!`는 확인이 필요한 항목, `·`는 참고 정보입니다. 터미널에서만 색상을 사용합니다. `NO_COLOR=1` 또는 `TERM=dumb`으로 색상을 끌 수 있습니다.
+
+일반 명령은 파이프로 연결해도 사람이 읽는 형식을 유지합니다. 기존 JSON을 처리하는 스크립트에는 명령 앞이나 뒤에 `--json-output`을 추가하세요. 성공하면 표준 출력에 JSON 값 하나를 기록합니다. 실패하면 0이 아닌 종료 코드와 함께 표준 오류에 `{"error":"…"}`를 기록합니다.
+
+```sh
+cstm doctor
+cstm doctor --json-output | jq '.codex'
+cstm --json-output inbox
+cstm events status --json-output
+```
+
+MCP, ACP, Hook과 외부 어댑터의 통신 형식은 그대로 유지합니다. `cstm hook config`는 바로 복사할 수 있도록 기본적으로 들여쓴 JSON을 출력합니다.
 
 ## 참여 관리
 

@@ -2,6 +2,7 @@ mod adapter;
 mod agy;
 mod codex;
 mod mcp;
+mod output;
 mod setup;
 mod store;
 
@@ -27,11 +28,14 @@ struct Cli {
     /// codex:THREAD_ID or agy:SESSION_ID (defaults to CSTM_SESSION or CODEX_THREAD_ID)
     #[arg(long, global = true)]
     session: Option<String>,
+    /// Print machine-readable JSON instead of the terminal view
+    #[arg(long, global = true)]
+    json_output: bool,
     #[command(subcommand)]
     command: Command,
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum Command {
     /// Create a named consortium
     Create { name: String },
@@ -99,7 +103,7 @@ enum Command {
     /// Install the shared skill for this user
     Install,
 }
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum Preference {
     Status,
     Enable { event: Event },
@@ -280,9 +284,38 @@ async fn daemon(action: Service) -> Result<Value> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let result = match cli.command {
+async fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        if e.use_stderr()
+            && env::args_os()
+                .skip(1)
+                .take_while(|a| a != "--")
+                .any(|a| a == "--json-output")
+        {
+            eprintln!("{}", json!({"error": e.render().to_string().trim_end()}));
+            std::process::exit(e.exit_code());
+        }
+        e.exit()
+    });
+    let json = cli.json_output;
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let message = format!("{e:#}");
+            if json {
+                eprintln!("{}", json!({"error":message}));
+            } else {
+                eprintln!("{}", output::error(&message));
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    use std::io::Write;
+    let result = match cli.command.clone() {
         Command::Daemon { action } => daemon(action).await?,
         Command::Install => install()?,
         Command::Mcp => return mcp::serve(),
@@ -307,6 +340,18 @@ async fn main() -> Result<()> {
             store::execute(&mut store::open()?, session.as_deref(), cmd)?
         }
     };
-    println!("{result}");
-    Ok(())
+    let view = match (&cli.command, cli.json_output) {
+        (
+            Command::Hook {
+                action: Hook::Config,
+            },
+            false,
+        ) => serde_json::to_string_pretty(&result)?,
+        (Command::Hook { .. }, _) | (_, true) => result.to_string(),
+        (command, false) => output::render(command, &result),
+    };
+    match writeln!(std::io::stdout().lock(), "{view}") {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
+    }
 }

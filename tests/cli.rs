@@ -5,6 +5,7 @@ fn cli(home: &tempfile::TempDir, session: &str, args: &[&str]) -> std::process::
     Command::new(env!("CARGO_BIN_EXE_cstm"))
         .env("CSTM_HOME", home.path().join("state"))
         .env("CSTM_SESSION", session)
+        .arg("--json-output")
         .args(args)
         .output()
         .unwrap()
@@ -129,4 +130,79 @@ fn install_preserves_existing_skills() {
     std::fs::write(&file, "local").unwrap();
     assert!(!install());
     assert_eq!(std::fs::read_to_string(file).unwrap(), "local");
+}
+
+#[test]
+fn human_views_and_json_share_data_but_not_terminal_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let view = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_cstm"))
+            .env("CSTM_HOME", dir.path().join("state"))
+            .env("CSTM_SESSION", "codex:a")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let empty = view(&["list"]);
+    assert!(empty.contains("cstm create"));
+    run(&dir, "codex:a", &["create", "demo"]);
+    run(&dir, "codex:a", &["join", "demo", "--as", "one"]);
+    run(&dir, "agy:b", &["join", "demo", "--as", "검토자"]);
+    let body = "첫 줄\n\x1b[2Jsecond line";
+    run(&dir, "agy:b", &["send", "one", body]);
+    let inbox = view(&["inbox"]);
+    assert!(
+        inbox.contains("@검토자 → @one")
+            && inbox.contains("첫 줄")
+            && inbox.contains("second line")
+    );
+    assert!(!inbox.contains('\x1b'));
+    let raw = view(&["inbox", "--json-output"]);
+    let rows: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(rows[1]["body"], body);
+    assert_eq!(rows, run(&dir, "codex:a", &["inbox"]));
+    let prefs: Value = serde_json::from_str(&view(&["events", "status", "--json-output"])).unwrap();
+    assert_eq!(prefs, serde_json::json!({"wake_on":[]}));
+}
+
+#[test]
+fn json_errors_are_isolated_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [&["members"][..], &["delete", "demo"], &["bad-command"]] {
+        let output = cli(&dir, "codex:a", args);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert!(error["error"].is_string());
+    }
+}
+
+#[test]
+fn doctor_reports_missing_integrations_without_changing_its_json_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let doctor = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_cstm"))
+            .env("HOME", dir.path())
+            .env("CSTM_HOME", dir.path().join("state"))
+            .env("PATH", dir.path())
+            .env("CSTM_CODEX_SOCKET", dir.path().join("missing.sock"))
+            .arg("doctor")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let human = doctor(&[]);
+    assert!(human.lines().next().unwrap().contains("issues"));
+    assert!(
+        human.contains("Unreachable") && human.contains("Codex") && human.contains("Antigravity")
+    );
+    assert!(!human.contains('\x1b'));
+    let json: Value = serde_json::from_str(&doctor(&["--json-output"])).unwrap();
+    assert_eq!(json["daemon_reachable"], false);
+    assert_eq!(json["codex"]["socket_reachable"], false);
+    assert_eq!(json["agy"]["hooks"], false);
 }
