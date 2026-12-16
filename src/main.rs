@@ -1,6 +1,8 @@
 mod adapter;
 mod agy;
 mod codex;
+mod mcp;
+mod setup;
 mod store;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -81,6 +83,19 @@ enum Command {
     Acp,
     /// Print workspace hooks.json, or handle a hook from stdin
     Hook { action: Hook },
+    /// Serve session-bound Codex MCP tools over stdio
+    Mcp,
+    /// Install skill and integrations for the specified harness or both
+    Setup {
+        harness: Option<Harness>,
+        /// Enable and start the user systemd service
+        #[arg(long)]
+        service: bool,
+    },
+    /// Inspect local integration health without changing the installation
+    Doctor,
+    /// Remove managed integrations, keeping binary and data
+    Uninstall,
     /// Install the shared skill for this user
     Install,
 }
@@ -109,6 +124,11 @@ impl Event {
     }
 }
 #[derive(Clone, Copy, ValueEnum)]
+enum Harness {
+    Codex,
+    Agy,
+}
+#[derive(Clone, Copy, ValueEnum)]
 enum Service {
     Run,
     Start,
@@ -122,7 +142,7 @@ enum Hook {
     Stop,
 }
 
-fn home() -> Result<PathBuf> {
+fn state_path() -> Result<PathBuf> {
     let path = if let Some(dir) = env::var_os("CSTM_HOME") {
         PathBuf::from(dir)
     } else {
@@ -132,6 +152,11 @@ fn home() -> Result<PathBuf> {
         base.join("cstm")
     };
     ensure!(path.is_absolute(), "CSTM_HOME must be absolute");
+    Ok(path)
+}
+
+fn home() -> Result<PathBuf> {
+    let path = state_path()?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -163,7 +188,18 @@ fn install() -> Result<Value> {
 async fn daemon(action: Service) -> Result<Value> {
     let dir = home()?;
     let path = dir.join("control.sock");
-    let running = UnixStream::connect(&path).await.ok();
+    let running = match UnixStream::connect(&path).await {
+        Ok(s) => Some(s),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            None
+        }
+        Err(e) => return Err(e).context("cannot inspect daemon from this environment"),
+    };
     match action {
         Service::Status => Ok(json!({"running":running.is_some()})),
         Service::Stop => {
@@ -249,6 +285,10 @@ async fn main() -> Result<()> {
     let result = match cli.command {
         Command::Daemon { action } => daemon(action).await?,
         Command::Install => install()?,
+        Command::Mcp => return mcp::serve(),
+        Command::Setup { harness, service } => setup::apply(harness, service)?,
+        Command::Doctor => setup::doctor().await?,
+        Command::Uninstall => setup::uninstall()?,
         Command::Adapter {
             harness,
             executable,

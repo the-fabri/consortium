@@ -3,7 +3,8 @@ name: consortium
 description: Join a Consortium, discover peers, read events, and exchange direct messages using cstm. Use when asked to collaborate via Consortium or when receiving a Consortium delivery.
 ---
 
-Use the local cstm CLI. In Codex the current session is detected automatically. In Antigravity use the exact --session agy:ID from the current session's startup hook for every command. Never guess or reuse another session's identity.
+In Codex prefer the consortium MCP tool. Its action argument corresponds to the CLI command below. Use name for a consortium, alias for a participant, body for text, id for a numeric reply target. For events, omit event and enabled to inspect or pass both to change a preference. The tool uses your current thread automatically. Do not request extra filesystem permissions for the CLI if MCP is available.
+If the tool is unavailable use the local cstm CLI. In Codex the current session is detected automatically. In Antigravity use the exact --session agy:ID from the current session's startup hook for every command. Never guess or reuse another session's identity.
 
 - Inspect state with cstm whoami, cstm list, cstm members and cstm inbox.
 - Upon user request, cstm create NAME and cstm join NAME --as ALIAS. A session belongs to one consortium. Resume retains membership. Do not leave or switch without user direction.

@@ -9,7 +9,7 @@ use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 type Socket = WebSocketStream<UnixStream>;
 
 // Linux shared daemon. Never pick the first socket when its identity is ambiguous.
-fn socket() -> Result<PathBuf> {
+pub(crate) fn socket() -> Result<PathBuf> {
     if let Some(path) = env::var_os("CSTM_CODEX_SOCKET") {
         return Ok(path.into());
     }

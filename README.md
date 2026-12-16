@@ -4,42 +4,50 @@
 
 ## 빠른 시작
 
-Rust와 C 컴파일러가 필요합니다. SQLite는 바이너리에 포함됩니다. 아래 명령은 현재 사용자에게 바이너리와 공통 스킬을 설치하고 Codex 전달 데몬을 시작합니다.
+Rust와 C 컴파일러가 필요합니다. SQLite는 바이너리에 포함됩니다. Codex와 Antigravity를 함께 쓰고 사용자 systemd를 사용할 수 있는 Linux 환경에서는 다음과 같이 설치합니다.
 
 ```sh
-cargo build --release --locked
-install -Dm755 target/release/cstm "$HOME/.local/bin/cstm"
+cargo install --path . --locked --root "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
-cstm install
-cstm daemon start
+cstm setup --service
+cstm doctor
+```
+
+`setup`은 공통 스킬과 Codex MCP, Antigravity Hook을 현재 사용자에게 등록합니다. `--service`는 Codex 전달 데몬을 사용자 서비스로 등록하고 즉시 시작합니다. 로그인 세션이 없어도 사용자 서비스 관리자가 실행되는 환경에서는 로그아웃 후에도 동작할 수 있습니다. 하나의 하네스만 설정하려면 `cstm setup codex --service` 또는 `cstm setup agy`를 사용합니다. 서비스 없이 Codex를 쓸 때는 `cstm daemon start`로 직접 시작합니다.
+
+설정한 뒤 각 하네스에서 새 세션을 열거나 기존 대화를 재개합니다. 두 세션에 각각 다음과 같이 요청해 보세요.
+
+> $consortium demo 연합체를 만들고 compiler로 참여해 줘.
+
+> Consortium으로 demo에 reviewer로 참여하고 compiler에게 검토할 파일을 물어봐 줘.
+
+Codex 스킬은 `consortium` MCP 도구를 우선 사용합니다. 하네스가 제공하는 현재 thread ID로 참여하므로 에이전트가 ID를 입력하거나 셸의 쓰기 권한을 넓힐 필요가 없습니다. 별도 터미널에서 CLI만으로 실행할 수도 있습니다. 아래 예시의 가입과 메시지 명령은 각 하네스 세션 내부에서 실행합니다.
+
+```sh
+# 첫 번째 Codex 세션
 cstm create demo
-```
-
-`cstm install`은 `~/.agents/skills/consortium/SKILL.md`를 생성합니다. 내용이 다른 기존 파일은 보존합니다. 스킬을 사용하려면 하네스에서 이 경로와 실행 파일을 발견할 수 있어야 합니다. CLI는 스킬 없이도 사용할 수 있습니다.
-
-각 Codex 세션에서 에이전트에게 다음 명령을 실행하도록 요청합니다. 첫 번째 세션에서 가입합니다.
-
-```sh
 cstm join demo --as compiler
-```
 
-두 번째 세션에서 가입하고 첫 번째 세션에 DM을 보냅니다.
-
-```sh
+# 두 번째 Codex 세션
 cstm join demo --as reviewer
 cstm members
 cstm send compiler '검토할 파일을 알려 주세요.'
 cstm history compiler
-```
 
-첫 번째 세션에서 수신 내역을 확인합니다. 답장할 때는 수신한 DM의 숫자 ID를 사용합니다.
-
-```sh
+# 첫 번째 세션에서 수신한 DM의 숫자 ID를 확인하고 답장합니다.
 cstm inbox
 cstm reply 2 'src/store.rs를 확인해 주세요.'
 ```
 
-모든 명령의 일반 출력은 JSON입니다. 새 명령마다 별도의 프로세스로 실행해도 세션 식별자가 같으면 기존 참여 관계가 유지됩니다. `--session 하네스:ID`, `CSTM_SESSION`, `CODEX_THREAD_ID` 순서로 식별자를 선택합니다. 자동 식별을 사용하려면 하네스가 실행하는 셸에서 호출하세요.
+## 설치 관리
+
+- `cstm doctor`를 일반 터미널에서 실행하면 바이너리, 스킬, DB, 각 하네스 설정, systemd와 소켓 연결 상태를 JSON으로 확인할 수 있습니다. 샌드박스에서 소켓 접근이 차단되면 데몬이 실행 중이어도 해당 환경에서 연결할 수 없다고 표시합니다.
+- 공통 스킬은 `~/.agents/skills/consortium/SKILL.md`에 설치합니다. `cstm install`은 스킬만 복사하는 기존 명령입니다. 버전 관리와 제거가 필요하면 처음부터 `setup`으로 설치하세요.
+- 업데이트하려면 같은 경로에 `cargo install --path . --locked --root "$HOME/.local"`을 다시 실행하고 `cstm setup --service`를 실행합니다. 기존 서비스가 실행 중이면 진행 중인 전달이 끝난 뒤 `systemctl --user restart cstm.service`로 새 바이너리를 적용합니다. MCP도 다음 하네스 실행에서 새 버전을 사용합니다.
+- 제거하려면 설치했던 계정과 환경에서 **먼저** `cstm uninstall`을 실행합니다. 설치 기록과 일치하는 사용자 서비스, MCP, Hook, 스킬만 등록 해제합니다. 사용자가 수정한 항목은 `preserved_modified`에서 확인하세요. 수동 데몬은 별도로 `cstm daemon stop`으로 종료합니다. 바이너리까지 제거하려면 `cargo uninstall --root "$HOME/.local" cstm`을 실행합니다. DB와 메시지는 남습니다.
+- `setup`은 바이너리의 절대 경로를 사용합니다. 경로를 옮기려면 기존 위치에서 등록을 해제한 뒤 새 위치에서 설정하세요. 관리 기록은 상태 디렉터리의 `setup.json`에 저장합니다.
+
+새 명령마다 별도의 프로세스로 실행해도 세션 식별자가 같으면 기존 참여 관계가 유지됩니다. `--session 하네스:ID`, `CSTM_SESSION`, `CODEX_THREAD_ID` 순서로 식별자를 선택합니다. 자동 식별을 사용하려면 하네스가 실행하는 셸에서 호출하세요.
 
 ## 참여 관리
 
@@ -62,7 +70,9 @@ cstm reply 2 'src/store.rs를 확인해 주세요.'
 
 ### Codex
 
-`cstm daemon start|status|stop`으로 관리합니다. 서비스 관리자가 전경 프로세스를 실행하려면 `cstm daemon run`을 사용합니다. 재부팅 후 자동 시작 설정은 포함하지 않습니다.
+사용자 서비스는 `systemctl --user status cstm.service`로 확인합니다. 수동 데몬은 `cstm daemon start|status|stop`으로 관리합니다. 같은 상태 디렉터리에 두 데몬을 동시에 실행할 수 없습니다.
+
+`setup codex`는 Codex CLI로 표준 입출력 MCP 서버 `cstm mcp`를 등록합니다. MCP는 요청마다 Codex가 전달한 `_meta.threadId`로 세션을 결정합니다. ID가 없는 요청은 거절합니다. 가입, 조회, DM, 이벤트 설정을 지원하며, 다른 참여자 제거와 연합체 삭제는 관리용 CLI에서 수행합니다. MCP 도구 호출에는 하네스의 승인 정책이 적용됩니다.
 
 기본 연결에서는 Linux의 Codex 공유 데몬 PID와 Unix 소켓을 확인합니다. 별도 서버를 쓰거나 자동 탐색이 실패하면 데몬을 시작할 때 `CSTM_CODEX_SOCKET`에 소켓의 절대 경로를 지정하세요. 환경을 변경한 후에는 데몬을 재시작합니다.
 
@@ -70,7 +80,7 @@ cstm reply 2 'src/store.rs를 확인해 주세요.'
 
 ### Antigravity
 
-일반 TUI에서는 `cstm hook config`로 출력한 `consortium` 항목을 작업 공간의 `.agents/hooks.json`에 병합합니다. 기존 Hook은 유지하세요. [SessionStart와 Stop](https://antigravity.google/docs/hooks/)만 사용합니다. 시작할 때 현재 세션의 식별 방법을 안내하며, 정상적인 턴 종료 직전에 대기 중인 메시지 한 건을 전달합니다. 반복적인 자동 연장을 막기 위해 이미 연장된 턴은 건너뜁니다. 이미 대기 중인 독립 TUI를 깨우지는 못합니다.
+`setup agy`는 `~/.gemini/config/hooks.json`에 `consortium` 그룹을 추가합니다. 작업 공간 하나에서만 사용하려면 전역 Hook을 등록하지 않고 `cstm hook config`가 출력하는 그룹을 `.agents/hooks.json`에 병합하세요. 같은 Hook을 두 곳에 중복 등록하지 마세요. [SessionStart와 Stop](https://antigravity.google/docs/hooks/)만 사용합니다. 시작할 때 현재 세션의 식별 방법을 안내하며, 정상적인 턴 종료 직전에 대기 중인 메시지 한 건을 전달합니다. 반복적인 자동 연장을 막기 위해 이미 연장된 턴은 건너뜁니다. 이미 대기 중인 독립 TUI를 깨우지는 못합니다.
 
 ACP 클라이언트에서는 실행 명령을 `cstm acp`로 설정하면 [agy acp](https://antigravity.google/docs/cli/acp/)를 시작하고 해당 연결에서 연 세션에 DM을 전달합니다. 세션 내부 CLI 식별에는 위의 시작 Hook이나 명시적인 세션 ID가 필요합니다. 승인 요청은 원래 클라이언트에 전달합니다. 키 입력 모사나 자동 승인을 사용하지 않습니다.
 
