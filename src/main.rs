@@ -1,0 +1,272 @@
+mod adapter;
+mod agy;
+mod codex;
+mod store;
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    time::sleep,
+};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// codex:THREAD_ID or agy:SESSION_ID (defaults to CSTM_SESSION or CODEX_THREAD_ID)
+    #[arg(long, global = true)]
+    session: Option<String>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create a named consortium
+    Create { name: String },
+    /// List local consortia and participant counts
+    List,
+    /// Delete a consortium and its stored messages
+    Delete {
+        name: String,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    /// Join as a unique alias, retaining membership across restarts
+    Join {
+        name: String,
+        #[arg(long = "as")]
+        alias: String,
+    },
+    /// Leave and release your alias
+    Leave,
+    /// Remove a participant as the local operator
+    Remove { name: String, alias: String },
+    /// Change your alias
+    Rename { alias: String },
+    /// List participating sessions by alias and harness
+    Members,
+    /// Show current session and membership
+    Whoami,
+    /// Queue a direct message to an alias
+    Send { alias: String, body: String },
+    /// Reply to a received DM by message ID
+    Reply { id: i64, body: String },
+    /// Show received DMs and membership events
+    Inbox,
+    /// Show messages exchanged with a participant
+    History { alias: String },
+    /// Configure which future membership events wake this session
+    Events {
+        #[command(subcommand)]
+        action: Preference,
+    },
+    /// Manage the Codex delivery worker
+    Daemon { action: Service },
+    /// Run a delivery worker for a custom harness using a JSON-RPC executable
+    Adapter {
+        harness: String,
+        executable: PathBuf,
+    },
+    /// Run an ACP stdio bridge in front of agy acp
+    Acp,
+    /// Print workspace hooks.json, or handle a hook from stdin
+    Hook { action: Hook },
+    /// Install the shared skill for this user
+    Install,
+}
+#[derive(Subcommand)]
+enum Preference {
+    Status,
+    Enable { event: Event },
+    Disable { event: Event },
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum Event {
+    #[value(name = "member.joined")]
+    Joined,
+    #[value(name = "member.left")]
+    Left,
+    #[value(name = "member.renamed")]
+    Renamed,
+}
+impl Event {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Joined => "member.joined",
+            Self::Left => "member.left",
+            Self::Renamed => "member.renamed",
+        }
+    }
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum Service {
+    Run,
+    Start,
+    Stop,
+    Status,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum Hook {
+    Config,
+    Start,
+    Stop,
+}
+
+fn home() -> Result<PathBuf> {
+    let path = if let Some(dir) = env::var_os("CSTM_HOME") {
+        PathBuf::from(dir)
+    } else {
+        let base = env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or(
+            PathBuf::from(env::var_os("HOME").context("missing HOME")?).join(".local/state"),
+        );
+        base.join("cstm")
+    };
+    ensure!(path.is_absolute(), "CSTM_HOME must be absolute");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&path)?;
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
+        "Use a private directory (0700) for {}",
+        path.display()
+    );
+    Ok(path)
+}
+
+fn install() -> Result<Value> {
+    use std::io::Write;
+    let dir = PathBuf::from(env::var_os("HOME").context("missing HOME")?)
+        .join(".agents/skills/consortium");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("SKILL.md");
+    let skill = include_str!("../skills/consortium/SKILL.md");
+    if fs::read_to_string(&path).ok().as_deref() != Some(skill) {
+        fs::File::create_new(&path)
+            .context("cannot install skill without overwriting an existing file")?
+            .write_all(skill.as_bytes())?;
+    }
+    Ok(json!({"skill":path}))
+}
+
+async fn daemon(action: Service) -> Result<Value> {
+    let dir = home()?;
+    let path = dir.join("control.sock");
+    let running = UnixStream::connect(&path).await.ok();
+    match action {
+        Service::Status => Ok(json!({"running":running.is_some()})),
+        Service::Stop => {
+            let mut s = running.context("daemon is not running")?;
+            s.write_all(b"q").await?;
+            s.read_to_end(&mut vec![]).await?;
+            Ok(json!({"running":false}))
+        }
+        Service::Start => {
+            if running.is_none() {
+                use std::os::unix::process::CommandExt;
+                let mut child = std::process::Command::new(env::current_exe()?)
+                    .args(["daemon", "run"])
+                    .process_group(0)
+                    .current_dir(&dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(
+                        fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(dir.join("daemon.log"))?,
+                    )
+                    .spawn()?;
+                for _ in 0..60 {
+                    if UnixStream::connect(&path).await.is_ok() {
+                        return Ok(json!({"running":true}));
+                    }
+                    ensure!(child.try_wait()?.is_none(), "daemon failed, see daemon.log");
+                    sleep(Duration::from_millis(50)).await;
+                }
+                bail!("daemon startup timed out");
+            }
+            Ok(json!({"running":true}))
+        }
+        Service::Run => {
+            let lock = fs::File::create(dir.join("daemon.lock"))?;
+            lock.try_lock().context("daemon already running")?;
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+            let mut db = store::open()?;
+            let listener = UnixListener::bind(&path)?;
+            let mut timer = tokio::time::interval(Duration::from_millis(500));
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let mut jobs = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _=term.recv()=>break,
+                    _=tokio::signal::ctrl_c()=>break,
+                    conn=listener.accept()=>{
+                        let(mut s,_)=conn?;
+                        if matches!(tokio::time::timeout(Duration::from_secs(1),s.read_u8()).await,Ok(Ok(b'q'))){
+                            drop(listener);fs::remove_file(&path)?;break;
+                        }
+                    }
+                    _=timer.tick(), if jobs.len()<8=>{
+                        if let Some(job)=store::claim(&mut db,"codex",None)?{
+                            jobs.spawn(async move{
+                                let status=codex::deliver(&job).await;
+                                (job.id,status)
+                            });
+                        }
+                    }
+                    Some(done)=jobs.join_next()=>{
+                        let (id,status)=done?;
+                        store::finish(&db,id,status)?;
+                    }
+                }
+            }
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+            Ok(json!({"running":false}))
+        }
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Command::Daemon { action } => daemon(action).await?,
+        Command::Install => install()?,
+        Command::Adapter {
+            harness,
+            executable,
+        } => return adapter::run(&harness, &executable).await,
+        Command::Hook { action } => agy::hook(action)?,
+        Command::Acp => return agy::bridge().await,
+        cmd => {
+            let session = cli
+                .session
+                .or_else(|| env::var("CSTM_SESSION").ok())
+                .or_else(|| {
+                    env::var("CODEX_THREAD_ID")
+                        .ok()
+                        .map(|id| format!("codex:{id}"))
+                });
+            store::execute(&mut store::open()?, session.as_deref(), cmd)?
+        }
+    };
+    println!("{result}");
+    Ok(())
+}

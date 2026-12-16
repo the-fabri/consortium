@@ -1,0 +1,21 @@
+[package]
+name = "cstm"
+version = "0.1.0"
+edition = "2024"
+description = "Local direct messaging between agent sessions"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "io-std", "time", "signal", "sync"] }
+tokio-tungstenite = "0.29"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = false

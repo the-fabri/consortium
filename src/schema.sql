@@ -1,0 +1,29 @@
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS rooms(name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS members(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room TEXT NOT NULL REFERENCES rooms ON DELETE CASCADE,
+    alias TEXT NOT NULL, session TEXT NOT NULL, harness TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+);
+CREATE UNIQUE INDEX IF NOT EXISTS session_room ON members(session) WHERE active=1;
+CREATE UNIQUE INDEX IF NOT EXISTS room_alias ON members(room,alias) WHERE active=1;
+CREATE TABLE IF NOT EXISTS preferences(
+    member INTEGER REFERENCES members ON DELETE CASCADE,
+    event TEXT NOT NULL, PRIMARY KEY(member,event)
+);
+CREATE TABLE IF NOT EXISTS messages(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender INTEGER NOT NULL REFERENCES members ON DELETE CASCADE,
+    recipient INTEGER NOT NULL REFERENCES members ON DELETE CASCADE,
+    author TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
+    parent INTEGER, state TEXT NOT NULL, due INTEGER NOT NULL DEFAULT 0,
+    created INTEGER NOT NULL DEFAULT(unixepoch())
+);
+CREATE INDEX IF NOT EXISTS inbox ON messages(recipient,state,id);
+CREATE INDEX IF NOT EXISTS ready ON messages(state,due);
+CREATE VIEW IF NOT EXISTS entries AS
+SELECT id,sender,recipient,kind,state,due,
+    json_object('id',id,'from',author,'to',target,'kind',kind,'body',body,
+                'reply_to',parent,'state',state,'created',created) AS payload
+FROM messages;
