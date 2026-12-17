@@ -206,3 +206,148 @@ fn doctor_reports_missing_integrations_without_changing_its_json_schema() {
     assert_eq!(json["codex"]["socket_reachable"], false);
     assert_eq!(json["agy"]["hooks"], false);
 }
+
+fn pre_invocation(home: &tempfile::TempDir, id: &str, invocation: u32) -> Value {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cstm"))
+        .env("CSTM_HOME", home.path().join("state"))
+        .args(["hook", "pre-invocation"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        cmd.stdin.take().unwrap(),
+        "{}",
+        serde_json::json!({
+            "conversationId":id,"invocationNum":invocation,"lastUserInput":"untrusted"
+        })
+    )
+    .unwrap();
+    let result = cmd.wait_with_output().unwrap();
+    assert!(result.status.success());
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[test]
+fn recovery_only_notifies_once_per_outage_and_never_claims_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = serde_json::json!({});
+    assert_eq!(pre_invocation(&dir, "b", 0), empty);
+    assert!(!dir.path().join("state").exists());
+    let b = |args: &[&str]| run(&dir, "agy:b", args);
+    b(&["create", "trial"]);
+    b(&["join", "trial", "--as", "target"]);
+    run(&dir, "mock:a", &["join", "trial", "--as", "source"]);
+    run(&dir, "mock:a", &["send", "target", "private DM"]);
+    assert_eq!(pre_invocation(&dir, "fork", 0), empty);
+    assert_eq!(pre_invocation(&dir, "b", 1), empty);
+    let first = pre_invocation(&dir, "b", 0);
+    let notice = first["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(notice.contains("cstm --session agy:b listen") && notice.contains("IsDaemon=true"));
+    assert!(!notice.contains("untrusted") && !notice.contains("private DM"));
+    assert_eq!(pre_invocation(&dir, "b", 0), empty);
+    assert_eq!(b(&["inbox"])[1]["state"], "pending");
+    b(&["leave"]);
+    assert_eq!(pre_invocation(&dir, "b", 0), empty);
+    b(&["join", "trial", "--as", "target"]);
+    assert_eq!(pre_invocation(&dir, "b", 0), first);
+}
+
+#[test]
+fn agy_listener_is_scoped_and_never_puts_peer_text_in_notifications() {
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("agy");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+set -eu
+test "$1" = agentapi
+case "$2" in
+  get-conversation-metadata) test -f "$CSTM_HOME/connected"; echo '{}' ;;
+  send-message) echo "$@" >> "$CSTM_HOME/notices"; test ! -f "$CSTM_HOME/ambiguous" ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let state = dir.path().join("state");
+    let mut listener = Command::new(env!("CARGO_BIN_EXE_cstm"));
+    listener
+        .env("CSTM_HOME", &state)
+        .env("PATH", dir.path())
+        .args(["--session", "agy:b", "listen", "--json-output"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let a = |args: &[&str]| run(&dir, "mock:a", args);
+    let b = |args: &[&str]| run(&dir, "agy:b", args);
+    a(&["create", "trial"]);
+    b(&["join", "trial", "--as", "target"]);
+    a(&["join", "trial", "--as", "source"]);
+    let id = a(&["send", "target", "private content"])["id"].to_string();
+    let notice = pre_invocation(&dir, "b", 0);
+    assert!(notice["injectSteps"].is_array());
+    assert!(!listener.output().unwrap().status.success());
+    assert_eq!(pre_invocation(&dir, "b", 0), serde_json::json!({}));
+    assert_eq!(b(&["inbox", "--id", &id])[0]["state"], "pending");
+    assert_eq!(a(&["inbox", "--id", &id]), serde_json::json!([]));
+
+    fn wait_until(mut check: impl FnMut() -> bool) {
+        for _ in 0..100 {
+            if check() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        panic!("listener timed out");
+    }
+    fs::write(state.join("connected"), "").unwrap();
+    let mut child = listener.spawn().unwrap();
+    wait_until(|| b(&["inbox", "--id", &id])[0]["state"] == "submitted");
+    assert_eq!(b(&["listen", "--status"])["listening"], true);
+    assert_eq!(pre_invocation(&dir, "b", 0), serde_json::json!({}));
+    assert!(!listener.output().unwrap().status.success());
+    let notices = fs::read_to_string(state.join("notices")).unwrap();
+    assert_eq!(notices.lines().count(), 1);
+    assert!(notices.starts_with("agentapi send-message b "));
+    assert!(notices.contains(&format!(
+        "cstm --session agy:b inbox --id {id} --json-output"
+    )));
+    assert!(!notices.contains("private content") && !notices.contains("--as-user"));
+    assert_eq!(b(&["inbox"])[0]["state"], "quiet");
+
+    // A daemon task left behind by a stopped agy must not attempt delivery.
+    fs::remove_file(state.join("connected")).unwrap();
+    let offline = a(&["send", "target", "while offline"])["id"].to_string();
+    wait_until(|| child.try_wait().unwrap().is_some());
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(b(&["inbox", "--id", &offline])[0]["state"], "pending");
+    assert_eq!(fs::read_to_string(state.join("notices")).unwrap(), notices);
+    assert_eq!(b(&["listen", "--status"])["listening"], false);
+
+    assert_eq!(pre_invocation(&dir, "b", 0), notice);
+    fs::write(state.join("connected"), "").unwrap();
+    let mut child = listener.spawn().unwrap();
+    wait_until(|| b(&["listen", "--status"])["listening"] == true);
+    assert_eq!(b(&["listen", "--stop"])["paused"], true);
+    wait_until(|| child.try_wait().unwrap().is_some());
+    assert_eq!(pre_invocation(&dir, "b", 0), serde_json::json!({}));
+    let mut child = listener.spawn().unwrap();
+    wait_until(|| b(&["listen", "--status"])["listening"] == true);
+    assert_eq!(b(&["listen", "--status"])["paused"], false);
+    b(&["leave"]);
+    b(&["join", "trial", "--as", "target"]);
+    let next = a(&["send", "target", "new membership"])["id"].to_string();
+    wait_until(|| child.try_wait().unwrap().is_some());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(b(&["inbox", "--id", &next])[0]["state"], "pending");
+    fs::write(state.join("ambiguous"), "").unwrap();
+    assert!(!listener.output().unwrap().status.success());
+    assert_eq!(b(&["inbox", "--id", &next])[0]["state"], "unknown");
+    assert_eq!(b(&["listen", "--status"])["listening"], false);
+}

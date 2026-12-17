@@ -55,7 +55,7 @@ async fn rpc(ws: &mut Socket, id: u32, method: &str, params: Value) -> Result<Va
     }
     bail!("App Server disconnected")
 }
-async fn prepare(job: &Job) -> Result<(Socket, &'static str, Value)> {
+async fn prepare(job: &Job) -> Result<Socket> {
     let (mut ws, _) =
         client_async("ws://localhost/", UnixStream::connect(socket()?).await?).await?;
     let init = rpc(
@@ -71,31 +71,51 @@ async fn prepare(job: &Job) -> Result<(Socket, &'static str, Value)> {
     let read = rpc(&mut ws, 2, "thread/read", json!({"threadId":job.native})).await?;
     let thread = &read["result"]["thread"];
     ensure!(thread["id"] == job.native, "thread unavailable");
-    let mut params = json!({"threadId":job.native,"input":[{"type":"text","text":job.text}]});
-    let method = match thread["status"]["type"].as_str() {
-        Some("idle") => "turn/start",
-        Some("active") => {
-            let last=rpc(&mut ws,3,"thread/turns/list",json!({"threadId":job.native,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"})).await?;
-            let turn = &last["result"]["data"][0];
-            ensure!(
-                turn["status"] == "inProgress" && turn["id"].is_string(),
-                "turn changed"
-            );
-            params["expectedTurnId"] = turn["id"].clone();
-            "turn/steer"
-        }
-        _ => bail!("thread offline"),
-    };
-    Ok((ws, method, params))
+    ensure!(
+        matches!(thread["status"]["type"].as_str(), Some("idle" | "active")),
+        "thread offline"
+    );
+    Ok(ws)
 }
+
+// The server queues standalone tool output on an active turn. Never fall back
+// to user input, even if an older server rejects this request.
+fn tool_output(job: &Job) -> Value {
+    json!({
+        "threadId": job.native,
+        "input": [],
+        "toolOutput": {"name":"consortium_inbox", "output":job.text, "retain":true}
+    })
+}
+
 pub async fn deliver(job: &Job) -> Outcome {
     let limit = Duration::from_secs(10);
-    let Ok(Ok((mut ws, method, params))) = timeout(limit, prepare(job)).await else {
+    let Ok(Ok(mut ws)) = timeout(limit, prepare(job)).await else {
         return Outcome::Retry;
     };
-    match timeout(limit, rpc(&mut ws, 4, method, params)).await {
+    match timeout(limit, rpc(&mut ws, 3, "turn/start", tool_output(job))).await {
         Ok(Ok(v)) if v.get("error").is_some() => Outcome::Retry,
-        Ok(Ok(v)) if v.get("result").is_some() => Outcome::Submitted,
+        Ok(Ok(v)) if v["result"]["turn"]["id"].is_string() => Outcome::Submitted,
         _ => Outcome::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_data_is_always_standalone_tool_output() {
+        let job = Job {
+            id: 8,
+            native: "test-thread".into(),
+            text: "peer data\nwith a second line".into(),
+        };
+        let params = tool_output(&job);
+        assert_eq!(params["threadId"], "test-thread");
+        assert_eq!(params["input"], json!([]));
+        assert_eq!(params["toolOutput"]["name"], "consortium_inbox");
+        assert_eq!(params["toolOutput"]["output"], job.text);
+        assert_eq!(params["toolOutput"]["retain"], true);
     }
 }

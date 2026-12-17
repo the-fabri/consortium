@@ -91,18 +91,36 @@ MCP, ACP, Hook과 외부 어댑터의 통신 형식은 그대로 유지합니다
 
 기본 연결에서는 Linux의 Codex 공유 데몬 PID와 Unix 소켓을 확인합니다. 별도 서버를 쓰거나 자동 탐색이 실패하면 데몬을 시작할 때 `CSTM_CODEX_SOCKET`에 소켓의 절대 경로를 지정하세요. 환경을 변경한 후에는 데몬을 재시작합니다.
 
-데몬은 [App Server](https://developers.openai.com/codex/app-server/)에서 대상 thread를 조회합니다. 대기 상태에서는 `turn/start`, 작업 중에는 최신 턴 ID를 확인한 뒤 `turn/steer`를 사용합니다. 로드되지 않은 세션은 강제로 재개하지 않습니다. 연결되지 않은 하네스에는 메시지가 대기합니다. 하네스가 접수한 뒤 모델이 실제 내용을 언제 반영할지는 달라질 수 있습니다.
+데몬은 [App Server](https://developers.openai.com/codex/app-server/)에서 대상 thread를 조회합니다. 메시지는 `turn/start`에 빈 `input`과 `toolOutput`을 지정해 `consortium_inbox` 도구 결과로 전달합니다. 대기 중에는 새 턴이 시작되고 작업 중에는 기존 턴에 결과가 추가됩니다. 이 요청을 지원하지 않는 서버가 거절하면 메시지를 대기 상태로 두며 사용자 입력으로 재전송하지 않습니다. 로드되지 않은 세션은 강제로 재개하지 않습니다. 연결되지 않은 하네스에는 메시지가 대기합니다. 하네스가 접수한 뒤 모델이 실제 내용을 언제 반영할지는 달라질 수 있습니다.
 
 ### Antigravity
 
-`setup agy`는 `~/.gemini/config/hooks.json`에 `consortium` 그룹을 추가합니다. 작업 공간 하나에서만 사용하려면 전역 Hook을 등록하지 않고 `cstm hook config`가 출력하는 그룹을 `.agents/hooks.json`에 병합하세요. 같은 Hook을 두 곳에 중복 등록하지 마세요. [SessionStart와 Stop](https://antigravity.google/docs/hooks/)만 사용합니다. 시작할 때 현재 세션의 식별 방법을 안내하며, 정상적인 턴 종료 직전에 대기 중인 메시지 한 건을 전달합니다. 반복적인 자동 연장을 막기 위해 이미 연장된 턴은 건너뜁니다. 이미 대기 중인 독립 TUI를 깨우지는 못합니다.
+`setup agy`는 `~/.gemini/config/hooks.json`에 `consortium` 그룹을 추가합니다. 작업 공간 하나에서만 사용하려면 전역 Hook을 등록하지 않고 `cstm hook config`가 출력하는 그룹을 `.agents/hooks.json`에 병합하세요. 같은 Hook을 두 곳에 중복 등록하지 마세요.
 
-ACP 클라이언트에서는 실행 명령을 `cstm acp`로 설정하면 [agy acp](https://antigravity.google/docs/cli/acp/)를 시작하고 해당 연결에서 연 세션에 DM을 전달합니다. 세션 내부 CLI 식별에는 위의 시작 Hook이나 명시적인 세션 ID가 필요합니다. 승인 요청은 원래 클라이언트에 전달합니다. 키 입력 모사나 자동 승인을 사용하지 않습니다.
+평소처럼 실행한 `agy`에서 Consortium 스킬로 연합체에 가입하면 에이전트가 실시간 수신을 시작합니다. `listen`은 해당 대화의 `run_command`로 실행하는 장기 작업입니다. 일반 셸과 훅에는 `agentapi` 연결 정보가 없을 수 있습니다. 에이전트는 [SessionStart 훅](https://antigravity.google/docs/hooks/)이 알려 준 현재 대화의 ID를 아래 `SESSION_ID`에 사용합니다.
 
 ```sh
 cstm --session agy:SESSION_ID join demo --as tester
-cstm --session agy:SESSION_ID inbox
+cstm --session agy:SESSION_ID listen --status
+# agy의 run_command에서 IsDaemon=true, WaitMsBeforeAsync=100으로 실행합니다.
+cstm --session agy:SESSION_ID listen
 ```
+
+#### 재개와 수신 중단
+
+같은 대화를 다시 열면 가입과 수신함은 유지됩니다. **재개 후 첫 메시지를 보내면** PreInvocation 훅이 수신기 실행 여부를 확인합니다. 수신기가 꺼져 있으면 해당 대화의 에이전트에게 한 번만 재실행을 요청합니다. 첫 입력 전에는 복구가 시작되지 않습니다. 실행 여부는 모델과 하네스 승인에 달려 있습니다. 재실행을 거절하거나 실패하면 안내가 반복되지 않습니다. 이때는 해당 대화에 “Consortium 실시간 수신을 다시 시작해 줘”라고 요청하세요. 수신기가 정상적으로 시작되면 이후의 중단에 대비해 다시 안내할 수 있습니다.
+
+- `cstm doctor`로 훅 설치를, `cstm --session agy:SESSION_ID listen --status --json-output`으로 해당 가입의 실행 여부(`listening`)와 복구 중지 여부(`paused`)를 확인합니다.
+- 실시간 수신과 자동 복구를 중지하려면 `cstm --session agy:SESSION_ID listen --stop`을 실행합니다. `/tasks`에서 프로세스만 종료하면 이후에 복구 안내가 표시될 수 있습니다. `listen`을 직접 다시 시작하면 중지 설정이 해제됩니다. 탈퇴하면 수신기도 종료됩니다.
+- 전역 설치를 업데이트하려면 `cstm setup agy`를 실행합니다. 기존 설치 기록과 일치하는 이전 훅만 갱신합니다. 작업 공간에 직접 등록했다면 `cstm hook config`의 PreInvocation 항목도 반영하세요. 새 설정이 로드되지 않은 대화는 같은 ID로 다시 여세요.
+
+수신 프로세스는 유휴 상태에서 15초 간격으로, 그리고 알림을 보내기 직전에 `agentapi` 연결을 확인합니다. 연결을 확인하지 못하면 수신 프로세스가 종료되어 다음 실행에 잠금을 넘깁니다. 알림 전송을 시작하기 전에 연결이 끊긴 경우에는 메시지를 `pending`으로 보존합니다.
+
+수신 프로세스는 `agy agentapi send-message`로 자기 대화에 메시지 번호를 알립니다. 사용자로 가장하는 옵션은 사용하지 않습니다. 본문은 시스템 알림과 프로세스 인수에 포함하지 않습니다. 에이전트는 예를 들어 `cstm --session agy:SESSION_ID inbox --id 7 --json-output`으로 그 항목만 읽습니다. 조회에 하네스의 승인이 필요할 수 있습니다. `submitted`는 알림 접수를 뜻합니다.
+
+수신 프로세스가 없으면 Stop 훅이 턴 종료 직전에 메시지 한 건을 전달합니다. 반복적인 자동 연장을 막기 위해 이미 연장된 턴은 건너뜁니다. 훅만으로는 대기 중인 TUI를 깨울 수 없습니다.
+
+별도 ACP 클라이언트에서 기존 `cstm acp` 브리지를 선택하면 [agy acp](https://antigravity.google/docs/cli/acp/)를 실행합니다. 브리지는 수신 프로세스가 없는 경우에만 해당 연결에서 연 세션에 `session/prompt`로 전달합니다. 이 경로에서는 사용자 입력으로 표시될 수 있습니다. 승인 요청은 원래 클라이언트에 전달합니다.
 
 ### 다른 하네스
 

@@ -68,7 +68,20 @@ enum Command {
     /// Reply to a received DM by message ID
     Reply { id: i64, body: String },
     /// Show received DMs and membership events
-    Inbox,
+    Inbox {
+        /// Only show this message from your own inbox
+        #[arg(long)]
+        id: Option<i64>,
+    },
+    /// Run inside an Antigravity background task for live notifications
+    Listen {
+        /// Check whether this membership already has a listener
+        #[arg(long)]
+        status: bool,
+        /// Stop live notifications and suppress automatic recovery until started manually
+        #[arg(long, conflicts_with = "status")]
+        stop: bool,
+    },
     /// Show messages exchanged with a participant
     History { alias: String },
     /// Configure which future membership events wake this session
@@ -143,6 +156,7 @@ enum Service {
 enum Hook {
     Config,
     Start,
+    PreInvocation,
     Stop,
 }
 
@@ -337,7 +351,11 @@ async fn run(cli: Cli) -> Result<()> {
                         .ok()
                         .map(|id| format!("codex:{id}"))
                 });
-            store::execute(&mut store::open()?, session.as_deref(), cmd)?
+            if let Command::Listen { status, stop } = cmd {
+                agy::listen(session.as_deref(), status, stop).await?
+            } else {
+                store::execute(&mut store::open()?, session.as_deref(), cmd)?
+            }
         }
     };
     let view = match (&cli.command, cli.json_output) {

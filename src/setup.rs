@@ -38,10 +38,11 @@ impl Paths {
             exe,
         })
     }
+    fn quoted_exe(&self) -> String {
+        format!("'{}'", self.exe.replace('\'', "'\"'\"'"))
+    }
     fn group(&self) -> Value {
-        let exe = format!("'{}'", self.exe.replace('\'', "'\"'\"'"));
-        json!({"SessionStart":[{"type":"command","command":format!("{exe} hook start")}],
-            "Stop":[{"type":"command","command":format!("{exe} hook stop")}]})
+        crate::agy::hook_group(&self.quoted_exe())
     }
     fn service(&self) -> String {
         let quoted = json!(self.exe.replace('%', "%%").replace('$', "$$"));
@@ -176,13 +177,17 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
     if agy {
         let raw = read(&paths.hooks)?;
         let mut config = object(raw.as_deref())?;
-        if let Some(current) = config.get("consortium") {
-            ensure!(
-                current == &paths.group(),
-                "existing consortium hook differs"
-            );
-        } else {
-            config["consortium"] = paths.group();
+        let group = paths.group();
+        if config.get("consortium") != Some(&group) {
+            if let Some(current) = config.get("consortium") {
+                let mut previous = group.clone();
+                previous.as_object_mut().unwrap().remove("PreInvocation");
+                ensure!(
+                    current == &previous && state.get("hooks") == Some(current),
+                    "existing consortium hook differs"
+                );
+            }
+            config["consortium"] = group;
             hooks = Some((raw, serde_json::to_string_pretty(&config)? + "\n"));
         }
     }
@@ -230,8 +235,10 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
     }
     if let Some((raw, updated)) = hooks {
         write(&paths.hooks, raw.as_deref(), &updated)?;
+        if state.get("hooks").is_none() || raw.is_none() {
+            state["created_hooks"] = json!(raw.is_none());
+        }
         state["hooks"] = paths.group();
-        state["created_hooks"] = json!(raw.is_none());
         save(&manifest, &state)?;
     }
     if service {

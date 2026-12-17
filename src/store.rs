@@ -157,10 +157,10 @@ pub fn execute(db: &mut Connection, sid: Option<&str>, cmd: Command) -> Result<V
                         )?;
                         send(db, &me, peer, body, Some(id))?
                     }
-                    Inbox => list(
+                    Inbox { id } => list(
                         db,
-                        "SELECT payload FROM entries WHERE recipient=? ORDER BY id",
-                        [me.id],
+                        "SELECT payload FROM entries WHERE recipient=?1 AND (?2 IS NULL OR id=?2) ORDER BY id",
+                        params![me.id, id],
                     )?,
                     History { alias } => {
                         let peer = find(db, "room=? AND alias=?", [&me.group, &alias])?;
@@ -207,7 +207,47 @@ pub enum Outcome {
     Retry,
     Unknown,
 }
-pub fn claim(db: &mut Connection, harness: &str, session: Option<&str>) -> Result<Option<Job>> {
+pub fn membership(db: &Connection, session: &str) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            "SELECT id FROM members WHERE active AND session=?",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub fn request_recovery(db: &Connection, member: i64) -> Result<bool> {
+    Ok(db.execute(
+        "INSERT OR IGNORE INTO agy_recovery(member) SELECT id FROM members WHERE active AND id=?",
+        [member],
+    )? == 1)
+}
+
+pub fn pause_listener(db: &Connection, member: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO agy_recovery(member,paused) VALUES(?,1) ON CONFLICT(member) DO UPDATE SET paused=1",
+        [member],
+    )?;
+    Ok(())
+}
+
+pub fn listener_paused(db: &Connection, member: i64) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agy_recovery WHERE member=? AND paused)",
+        [member],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn listener_started(db: &Connection, member: i64) -> Result<()> {
+    db.execute("DELETE FROM agy_recovery WHERE member=?", [member])?;
+    Ok(())
+}
+
+// Pin a session worker to the membership that started it, including across
+// a rapid leave and rejoin of the same harness conversation.
+pub fn claim(db: &mut Connection, harness: &str, member: Option<i64>) -> Result<Option<Job>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "UPDATE messages SET state='unknown' WHERE state='sending' AND due<=unixepoch()",
@@ -215,11 +255,11 @@ pub fn claim(db: &mut Connection, harness: &str, session: Option<&str>) -> Resul
     )?;
     let row = tx.query_row(
         "SELECT e.id,m.session,e.payload FROM entries e JOIN members m ON m.id=e.recipient
-      WHERE m.active AND m.harness=?1 AND (?2 IS NULL OR m.session=?2)
+      WHERE m.active AND m.harness=?1 AND (?2 IS NULL OR m.id=?2)
         AND e.state='pending' AND e.due<=unixepoch()
         AND NOT EXISTS(SELECT 1 FROM messages prev WHERE prev.recipient=e.recipient AND prev.id<e.id AND prev.state IN ('sending','pending'))
       ORDER BY e.id LIMIT 1",
-      params![harness,session],
+      params![harness,member],
       |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))
     ).optional()?;
     let result = if let Some((id, sid, payload)) = row {
@@ -281,8 +321,9 @@ mod tests {
                 },
             )?;
         }
-        let next = |db: &mut Connection| claim(db, "agy", Some("agy:b"));
-        assert!(claim(&mut db, "agy", Some("agy:x"))?.is_none());
+        let member = membership(&db, "agy:b")?.unwrap();
+        let next = |db: &mut Connection| claim(db, "agy", Some(member));
+        assert!(claim(&mut db, "agy", Some(member + 1))?.is_none());
         let first = next(&mut db)?.unwrap();
         assert!(next(&mut db)?.is_none());
         finish(&db, first.id, Outcome::Retry)?;
@@ -296,7 +337,7 @@ mod tests {
         assert!(third.id > second.id);
         finish(&db, third.id, Outcome::Unknown)?;
         assert!(next(&mut db)?.is_none());
-        let history = execute(&mut db, Some("agy:b"), Command::Inbox)?;
+        let history = execute(&mut db, Some("agy:b"), Command::Inbox { id: None })?;
         assert_eq!(history[0]["state"], "submitted");
         assert_eq!(history[1]["state"], "unknown");
         assert_eq!(history[2]["state"], "unknown");

@@ -47,7 +47,7 @@ fn parse(p: &Value) -> Result<(String, Command)> {
         },
         "whoami" => Command::Whoami,
         "members" => Command::Members,
-        "inbox" => Command::Inbox,
+        "inbox" => Command::Inbox { id: None },
         "history" => Command::History {
             alias: field("alias")?,
         },

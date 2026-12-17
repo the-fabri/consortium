@@ -180,6 +180,14 @@ fn doctor(v: &Value, s: &Style) -> String {
         r.check("CLI", false, "Unavailable");
     }
     r.installed("Hooks", &agy["hooks"]);
+    if agy["version"].is_string() {
+        r.lines.push(format!(
+            "    {}  {:<15} {}",
+            s.muted("·"),
+            "Live delivery",
+            "cstm --session agy:ID listen --status"
+        ));
+    }
     let summary = match r.warnings {
         0 => s.ok("✓ All checks passed"),
         1 => s.warn("! 1 issue"),
@@ -335,7 +343,20 @@ pub fn render(command: &Command, v: &Value) -> String {
         Doctor => doctor(v, &s),
         List => roster(v, false, &s),
         Members => roster(v, true, &s),
-        Inbox => messages(v, &s, "Inbox"),
+        Inbox { .. } => messages(v, &s, "Inbox"),
+        Listen { .. } => {
+            if v["paused"] == true {
+                if v["listening"] == true {
+                    "○ Antigravity listener stopping · recovery paused".into()
+                } else {
+                    "○ Antigravity listener stopped · recovery paused".into()
+                }
+            } else if v["listening"] == true {
+                s.ok("● Antigravity listener running")
+            } else {
+                "○ Antigravity listener stopped".into()
+            }
+        }
         History { alias } => messages(v, &s, &format!("History with @{}", clean(alias))),
         Create { .. } => format!("{ok} Created {}", s.accent(&text(&v["created"]))),
         Delete { .. } => format!("{ok} Deleted {}", text(&v["deleted"])),

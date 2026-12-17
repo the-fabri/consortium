@@ -12,6 +12,12 @@ CREATE TABLE IF NOT EXISTS preferences(
     member INTEGER REFERENCES members ON DELETE CASCADE,
     event TEXT NOT NULL, PRIMARY KEY(member,event)
 );
+-- At most one recovery prompt per listener outage. An explicit pause also
+-- suppresses reminders until a listener starts successfully.
+CREATE TABLE IF NOT EXISTS agy_recovery(
+    member INTEGER PRIMARY KEY REFERENCES members ON DELETE CASCADE,
+    paused INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS messages(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     sender INTEGER NOT NULL REFERENCES members ON DELETE CASCADE,

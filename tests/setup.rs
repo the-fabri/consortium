@@ -118,3 +118,47 @@ fn mcp_binds_each_call_to_its_thread_and_excludes_admin_actions() {
     assert_eq!(rows[6]["isError"], true);
     assert_eq!(read(7)["session"], "codex:a");
 }
+
+#[test]
+fn only_upgrade_hooks_that_match_the_previous_install_record() {
+    let home = tempfile::tempdir().unwrap();
+    let setup = || isolated(&home).args(["setup", "agy"]).output().unwrap();
+    let hooks = home.path().join(".gemini/config/hooks.json");
+    let record = home.path().join(".local/state/cstm/setup.json");
+    let read = |path: &std::path::Path| -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    assert!(setup().status.success());
+    let current = read(&hooks);
+    assert!(
+        current["consortium"]["PreInvocation"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" hook pre-invocation")
+    );
+    let mut older = current.clone();
+    older["consortium"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PreInvocation");
+    fs::write(&hooks, older.to_string()).unwrap();
+    // An operator's edit to the current version is not an old install.
+    assert!(!setup().status.success());
+    assert_eq!(read(&hooks), older);
+
+    let mut manifest = read(&record);
+    manifest["hooks"] = older["consortium"].clone();
+    fs::write(&record, manifest.to_string()).unwrap();
+    assert!(setup().status.success());
+    assert_eq!(read(&hooks), current);
+    assert_eq!(read(&record)["hooks"], current["consortium"]);
+    assert!(
+        isolated(&home)
+            .arg("uninstall")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!hooks.exists());
+}
