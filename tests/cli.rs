@@ -187,6 +187,7 @@ fn doctor_reports_missing_integrations_without_changing_its_json_schema() {
             .env("HOME", dir.path())
             .env("CSTM_HOME", dir.path().join("state"))
             .env("PATH", dir.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env("CSTM_CODEX_SOCKET", dir.path().join("missing.sock"))
             .arg("doctor")
             .args(args)
@@ -205,6 +206,8 @@ fn doctor_reports_missing_integrations_without_changing_its_json_schema() {
     assert_eq!(json["daemon_reachable"], false);
     assert_eq!(json["codex"]["socket_reachable"], false);
     assert_eq!(json["agy"]["hooks"], false);
+    assert_eq!(json["claude"]["hooks"], false);
+    assert_eq!(json["claude"]["skill"], false);
 }
 
 fn pre_invocation(home: &tempfile::TempDir, id: &str, invocation: u32) -> Value {
@@ -350,4 +353,124 @@ esac
     assert!(!listener.output().unwrap().status.success());
     assert_eq!(b(&["inbox", "--id", &next])[0]["state"], "unknown");
     assert_eq!(b(&["listen", "--status"])["listening"], false);
+}
+
+fn claude_hook(dir: &tempfile::TempDir, event: &str, sid: &str) -> std::process::Child {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cstm"))
+        .env("CSTM_HOME", dir.path().join("state"))
+        .env("CODEX_THREAD_ID", "unrelated")
+        .env("CSTM_SESSION", "mock:unrelated")
+        .args(["hook", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        serde_json::json!({
+            "session_id":sid,"hook_event_name":event,"last_assistant_message":"untrusted"
+        })
+    )
+    .unwrap();
+    child
+}
+
+fn finish_hook(mut child: std::process::Child, code: i32) -> String {
+    for _ in 0..150 {
+        if child.try_wait().unwrap().is_some() {
+            let out = child.wait_with_output().unwrap();
+            let message = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(code), "{message}");
+            assert!(out.stdout.is_empty());
+            return message;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    panic!("hook did not terminate")
+}
+
+#[test]
+fn claude_resume_wakes_once_for_own_dm_then_opted_in_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let hook = |event| claude_hook(&dir, event, "one");
+    assert!(finish_hook(hook("SessionStart"), 0).is_empty());
+    assert!(!dir.path().join("state").exists());
+    let a = |args: &[&str]| run(&dir, "mock:a", args);
+    let c = |args: &[&str]| run(&dir, "claude:one", args);
+    a(&["create", "room"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_cstm"))
+        .env("CSTM_HOME", dir.path().join("state"))
+        .env_remove("CSTM_SESSION")
+        .env("CODEX_THREAD_ID", "outer")
+        .env("CLAUDE_CODE_SESSION_ID", "one")
+        .args(["join", "room", "--as", "bob"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(c(&["whoami"])["alias"], "bob");
+    a(&["join", "room", "--as", "alice"]);
+    let id = a(&["send", "bob", "private DM"])["id"].as_i64().unwrap();
+    assert!(finish_hook(claude_hook(&dir, "SessionStart", "fork"), 0).is_empty());
+    c(&["events", "enable", "member.renamed"]);
+    a(&["rename", "other"]);
+    let msg = finish_hook(hook("SessionStart"), 2);
+    assert!(msg.contains(&format!("cstm inbox --id {id} --json-output")));
+    assert!(!msg.contains("private DM") && !msg.contains("untrusted"));
+    let inbox = c(&["inbox"]);
+    assert_eq!(inbox[0]["state"], "quiet");
+    assert_eq!(inbox[1]["state"], "unknown");
+    assert_eq!(inbox[2]["state"], "pending");
+    assert!(finish_hook(hook("Stop"), 2).contains(&format!("inbox #{}.", inbox[2]["id"])));
+    assert_eq!(c(&["inbox"])[2]["state"], "unknown");
+    assert!(
+        !cli(&dir, "claude:one", &["adapter", "claude", "/missing"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn claude_replaces_old_waiter_and_stops_on_session_end_or_leave() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = |args: &[&str]| run(&dir, "claude:one", args);
+    c(&["create", "room"]);
+    c(&["join", "room", "--as", "bob"]);
+    let db = rusqlite::Connection::open(dir.path().join("state/state.sqlite")).unwrap();
+    let start = || {
+        let token = || {
+            db.query_row("SELECT token FROM claude_watch", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+        };
+        let before = token();
+        let mut child = claude_hook(&dir, "Stop", "one");
+        for _ in 0..150 {
+            if token().is_some_and(|t| Some(t) != before) {
+                return child;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        child.wait().unwrap();
+        panic!("watch did not start")
+    };
+    let first = start();
+    let second = start();
+    assert!(finish_hook(first, 0).is_empty());
+    assert!(finish_hook(claude_hook(&dir, "SessionEnd", "one"), 0).is_empty());
+    assert!(finish_hook(second, 0).is_empty());
+    let third = start();
+    c(&["leave"]);
+    c(&["join", "room", "--as", "bob"]);
+    run(&dir, "mock:a", &["join", "room", "--as", "alice"]);
+    run(&dir, "mock:a", &["send", "bob", "new"]);
+    assert!(finish_hook(third, 0).is_empty());
+    assert_eq!(c(&["inbox"])[1]["state"], "pending");
 }

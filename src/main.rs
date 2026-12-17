@@ -1,5 +1,6 @@
 mod adapter;
 mod agy;
+mod claude;
 mod codex;
 mod mcp;
 mod output;
@@ -25,7 +26,7 @@ use tokio::{
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// codex:THREAD_ID or agy:SESSION_ID (defaults to CSTM_SESSION or CODEX_THREAD_ID)
+    /// codex:THREAD_ID, agy:SESSION_ID or claude:SESSION_ID (auto-detected in Codex and Claude Code)
     #[arg(long, global = true)]
     session: Option<String>,
     /// Print machine-readable JSON instead of the terminal view
@@ -102,7 +103,7 @@ enum Command {
     Hook { action: Hook },
     /// Serve session-bound Codex MCP tools over stdio
     Mcp,
-    /// Install skill and integrations for the specified harness or both
+    /// Install skill and integrations for the specified harness or all
     Setup {
         harness: Option<Harness>,
         /// Enable and start the user systemd service
@@ -144,6 +145,7 @@ impl Event {
 enum Harness {
     Codex,
     Agy,
+    Claude,
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum Service {
@@ -157,6 +159,8 @@ enum Hook {
     Config,
     Start,
     PreInvocation,
+    /// Claude Code asyncRewake and SessionEnd handler
+    Claude,
     Stop,
 }
 
@@ -312,6 +316,24 @@ async fn main() -> std::process::ExitCode {
         }
         e.exit()
     });
+    if matches!(
+        cli.command,
+        Command::Hook {
+            action: Hook::Claude
+        }
+    ) {
+        return match claude::hook().await {
+            Ok(Some(notice)) => {
+                eprintln!("{notice}");
+                ExitCode::from(2)
+            }
+            Ok(None) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cstm hook: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let json = cli.json_output;
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -346,6 +368,11 @@ async fn run(cli: Cli) -> Result<()> {
             let session = cli
                 .session
                 .or_else(|| env::var("CSTM_SESSION").ok())
+                .or_else(|| {
+                    env::var("CLAUDE_CODE_SESSION_ID")
+                        .ok()
+                        .map(|id| format!("claude:{id}"))
+                })
                 .or_else(|| {
                     env::var("CODEX_THREAD_ID")
                         .ok()

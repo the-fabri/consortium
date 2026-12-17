@@ -9,6 +9,7 @@ fn isolated(home: &tempfile::TempDir) -> Command {
     c.env("HOME", home.path())
         .env("CODEX_HOME", home.path().join(".codex"))
         .env_remove("CSTM_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("XDG_STATE_HOME")
         .env_remove("XDG_CONFIG_HOME");
     c
@@ -161,4 +162,80 @@ fn only_upgrade_hooks_that_match_the_previous_install_record() {
             .success()
     );
     assert!(!hooks.exists());
+}
+
+#[test]
+fn claude_setup_preserves_existing_hooks_and_settings_and_reverses_cleanly() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".claude");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("settings.json");
+    let original = json!({"model":"custom","hooks":{"Stop":[{"hooks":[{"type":"command","command":"other"}]}],"SessionStart":[]}});
+    fs::write(&path, original.to_string()).unwrap();
+    let read = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    for _ in 0..2 {
+        let out = isolated(&home)
+            .args(["setup", "claude", "--json-output"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["agy_hooks"], false);
+        assert_eq!(result["codex_mcp"], false);
+        assert_eq!(result["claude_hooks"], true);
+    }
+    let settings = read();
+    assert_eq!(settings["model"], "custom");
+    assert_eq!(settings["hooks"]["Stop"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        settings["hooks"]["Stop"][1]["hooks"][0]["asyncRewake"],
+        true
+    );
+    assert_eq!(
+        settings["hooks"]["SessionStart"][0]["hooks"][0]["asyncRewake"],
+        true
+    );
+    assert!(settings["hooks"]["SessionEnd"][0]["hooks"][0]["asyncRewake"].is_null());
+    let skill = dir.join("skills/consortium/SKILL.md");
+    assert!(skill.is_file());
+    assert!(
+        isolated(&home)
+            .arg("uninstall")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!skill.exists());
+    assert_eq!(read(), original);
+}
+
+#[test]
+fn claude_setup_refuses_conflicts_and_keeps_operator_edits() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".claude/settings.json");
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    let setup = || isolated(&home).args(["setup", "claude"]).output().unwrap();
+    fs::write(&path, r#"{"disableAllHooks":true}"#).unwrap();
+    assert!(!setup().status.success());
+    assert!(!home.path().join(".agents").exists());
+    fs::write(&path, "{}").unwrap();
+    assert!(setup().status.success());
+    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    settings["hooks"]["Stop"][0]["hooks"][0]["timeout"] = json!(123);
+    fs::write(&path, settings.to_string()).unwrap();
+    assert!(!setup().status.success());
+    let out = isolated(&home)
+        .args(["uninstall", "--json-output"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["preserved_modified"],
+        json!(["claude_hooks"])
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+        json!({"hooks":{"Stop":settings["hooks"]["Stop"]}})
+    );
 }

@@ -4,7 +4,7 @@
 
 ## 빠른 시작
 
-Rust와 C 컴파일러가 필요합니다. SQLite는 바이너리에 포함됩니다. Codex와 Antigravity를 함께 쓰고 사용자 systemd를 사용할 수 있는 Linux 환경에서는 다음과 같이 설치합니다.
+Rust와 C 컴파일러가 필요합니다. SQLite는 바이너리에 포함됩니다. Codex, Antigravity, Claude Code를 함께 쓰고 사용자 systemd를 사용할 수 있는 Linux 환경에서는 다음과 같이 설치합니다.
 
 ```sh
 cargo install --path . --locked --root "$HOME/.local"
@@ -13,7 +13,7 @@ cstm setup --service
 cstm doctor
 ```
 
-`setup`은 공통 스킬과 Codex MCP, Antigravity Hook을 현재 사용자에게 등록합니다. `--service`는 Codex 전달 데몬을 사용자 서비스로 등록하고 즉시 시작합니다. 로그인 세션이 없어도 사용자 서비스 관리자가 실행되는 환경에서는 로그아웃 후에도 동작할 수 있습니다. 하나의 하네스만 설정하려면 `cstm setup codex --service` 또는 `cstm setup agy`를 사용합니다. 서비스 없이 Codex를 쓸 때는 `cstm daemon start`로 직접 시작합니다.
+`setup`은 공통 스킬, Codex MCP, Antigravity 훅, Claude Code 스킬과 훅을 현재 사용자에게 등록합니다. `--service`는 Codex 전달 데몬을 사용자 서비스로 등록하고 즉시 시작합니다. 로그인 세션이 없어도 사용자 서비스 관리자가 실행되는 환경에서는 로그아웃 후에도 동작할 수 있습니다. 하나의 하네스만 설정하려면 `cstm setup codex --service`, `cstm setup agy`, `cstm setup claude` 중 하나를 사용합니다. 서비스 없이 Codex를 쓸 때는 `cstm daemon start`로 직접 시작합니다.
 
 설정한 뒤 각 하네스에서 새 세션을 열거나 기존 대화를 재개합니다. 두 세션에 각각 다음과 같이 요청해 보세요.
 
@@ -47,11 +47,11 @@ cstm reply 2 'src/store.rs를 확인해 주세요.'
 - 제거하려면 설치했던 계정과 환경에서 **먼저** `cstm uninstall`을 실행합니다. 설치 기록과 일치하는 사용자 서비스, MCP, Hook, 스킬만 등록 해제합니다. 사용자가 수정한 항목은 그대로 두고 목록에 표시합니다. JSON 출력에서는 `preserved_modified`에 해당 목록이 담깁니다. 수동 데몬은 별도로 `cstm daemon stop`으로 종료합니다. 바이너리까지 제거하려면 `cargo uninstall --root "$HOME/.local" cstm`을 실행합니다. DB와 메시지는 남습니다.
 - `setup`은 바이너리의 절대 경로를 사용합니다. 경로를 옮기려면 기존 위치에서 등록을 해제한 뒤 새 위치에서 설정하세요. 관리 기록은 상태 디렉터리의 `setup.json`에 저장합니다.
 
-새 명령마다 별도의 프로세스로 실행해도 세션 식별자가 같으면 기존 참여 관계가 유지됩니다. `--session 하네스:ID`, `CSTM_SESSION`, `CODEX_THREAD_ID` 순서로 식별자를 선택합니다. 자동 식별을 사용하려면 하네스가 실행하는 셸에서 호출하세요.
+새 명령마다 별도의 프로세스로 실행해도 세션 식별자가 같으면 기존 참여 관계가 유지됩니다. `--session 하네스:ID`, `CSTM_SESSION`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` 순서로 식별자를 선택합니다. 자동 식별을 사용하려면 하네스가 실행하는 셸에서 호출하세요.
 
 ## CLI 출력
 
-`cstm doctor`는 첫 줄에 점검 결과를 요약하고 로컬 서비스, Codex, Antigravity 순으로 상태를 표시합니다. `✓`는 정상, `!`는 확인이 필요한 항목, `·`는 참고 정보입니다. 터미널에서만 색상을 사용합니다. `NO_COLOR=1` 또는 `TERM=dumb`으로 색상을 끌 수 있습니다.
+`cstm doctor`는 첫 줄에 점검 결과를 요약하고 로컬 서비스, Codex, Antigravity, Claude Code 순으로 상태를 표시합니다. `✓`는 정상, `!`는 확인이 필요한 항목, `·`는 참고 정보입니다. 터미널에서만 색상을 사용합니다. `NO_COLOR=1` 또는 `TERM=dumb`으로 색상을 끌 수 있습니다.
 
 일반 명령은 파이프로 연결해도 사람이 읽는 형식을 유지합니다. 기존 JSON을 처리하는 스크립트에는 명령 앞이나 뒤에 `--json-output`을 추가하세요. 성공하면 표준 출력에 JSON 값 하나를 기록합니다. 실패하면 0이 아닌 종료 코드와 함께 표준 오류에 `{"error":"…"}`를 기록합니다.
 
@@ -122,9 +122,21 @@ cstm --session agy:SESSION_ID listen
 
 별도 ACP 클라이언트에서 기존 `cstm acp` 브리지를 선택하면 [agy acp](https://antigravity.google/docs/cli/acp/)를 실행합니다. 브리지는 수신 프로세스가 없는 경우에만 해당 연결에서 연 세션에 `session/prompt`로 전달합니다. 이 경로에서는 사용자 입력으로 표시될 수 있습니다. 승인 요청은 원래 클라이언트에 전달합니다.
 
+### Claude Code
+
+`cstm setup claude`는 `~/.claude/skills/consortium/SKILL.md`를 설치하고 `~/.claude/settings.json`의 기존 훅 목록에 명령을 추가합니다. `CLAUDE_CONFIG_DIR`을 설정했다면 해당 디렉터리를 사용합니다. 설치와 제거는 같은 프로필에서 실행하세요. 모델과 도구 승인 설정은 변경하지 않습니다.
+
+설치 후 평소처럼 Claude Code를 열고 `/consortium demo에 reviewer로 참여해 줘`처럼 요청하세요. Bash에서 실행한 `cstm`은 Claude Code가 제공하는 [현재 세션 ID](https://code.claude.com/docs/en/env-vars)를 사용합니다. 별도 데몬이나 `listen` 명령은 필요하지 않습니다.
+
+- 가입한 턴이 끝나거나 기존 대화를 재개하면 `Stop` 또는 `SessionStart` 훅이 수신을 시작합니다. [asyncRewake](https://code.claude.com/docs/en/hooks#run-hooks-in-the-background)를 지원하는 버전이 필요합니다. 가입하지 않은 세션에서는 훅이 바로 종료됩니다.
+- DM이나 활성화를 허용한 이벤트가 도착하면 훅이 종료 코드 2로 수신함 번호를 알립니다. Claude Code에서 이 알림을 훅 오류로 표시할 수 있습니다. 에이전트는 `cstm inbox --id 7 --json-output`처럼 해당 항목만 읽습니다. Bash 실행에는 승인이 필요할 수 있습니다. 훅에는 접수 확인이 없으므로 전달 기록은 `unknown`으로 남습니다.
+- 한 번에 한 건을 알리고 턴이 끝날 때마다 다음 수신을 시작합니다. 훅의 대기 제한은 7일입니다. 대기 시간이 만료되거나 턴이 중단돼 다음 훅이 실행되지 않으면 같은 대화를 재개하거나 한 턴을 완료하세요. `SessionEnd`는 대기를 종료하며 가입과 수신함은 유지됩니다.
+
+Claude Code 2.1.336의 로컬 모의 응답 실험과 검증 범위는 [PoC 기록](poc/README.md#claude-code-로컬-훅-검증)에 정리했습니다.
+
 ### 다른 하네스
 
-`cstm adapter NAME /path/to/program`을 전경에서 실행합니다. `codex`와 `agy`는 내장 하네스 이름입니다. 다른 이름은 `--session NAME:ID`로 사용할 수 있습니다. 신뢰하는 실행 파일만 지정하세요. 워커는 전달 건마다 자식 프로세스를 실행하고 JSON-RPC 요청 한 줄을 표준 입력에 쓴 뒤 입력을 닫습니다.
+`cstm adapter NAME /path/to/program`을 전경에서 실행합니다. `codex`, `agy`, `claude`는 내장 하네스 이름입니다. 다른 이름은 `--session NAME:ID`로 사용할 수 있습니다. 신뢰하는 실행 파일만 지정하세요. 워커는 전달 건마다 자식 프로세스를 실행하고 JSON-RPC 요청 한 줄을 표준 입력에 쓴 뒤 입력을 닫습니다.
 
 ```json
 {"jsonrpc":"2.0","id":42,"method":"deliver","params":{"session":"native-id","text":"..."}}
@@ -145,7 +157,7 @@ cstm --session agy:SESSION_ID listen
 - `pending`은 서버에 저장된 전달 대기 상태입니다. 오프라인이거나 명시적으로 거부된 요청은 5초 후부터 다시 시도할 수 있습니다.
 - `sending`은 워커가 처리 중인 상태입니다. 같은 수신자의 다음 메시지는 앞선 요청이 끝날 때까지 대기합니다.
 - `submitted`는 하네스가 접수했다는 의미입니다. 읽음이나 작업 완료까지 보장하지 않습니다.
-- `unknown`은 접수 여부가 불명확한 상태입니다. 접수 확인이 없는 Stop Hook, 전송 후 연결 단절, 5분 이상 남은 처리 중 기록이 해당합니다. 중복을 피하기 위해 자동 재전송하지 않습니다.
+- `unknown`은 접수 여부가 불명확한 상태입니다. 접수 확인이 없는 Claude Code 훅이나 Antigravity Stop 훅, 전송 후 연결 단절, 5분 이상 남은 처리 중 기록이 해당합니다. 중복을 피하기 위해 자동 재전송하지 않습니다.
 - `quiet`은 활성화하지 않는 이벤트입니다. `cancelled`는 탈퇴로 전달이 취소된 대기 메시지입니다.
 
 같은 OS 사용자 안에서 세션 ID는 주소로 쓰입니다. 로컬 명령은 다른 세션 ID를 지정하거나 관리 기능을 실행할 수 있습니다. 서로 신뢰하지 않는 사용자나 프로젝트 간 격리 수단으로 사용하지 마세요. 메시지는 로컬 DB에 평문으로 저장되며 전달되면 대상 모델 제공업체의 대화 맥락에 포함될 수 있습니다.

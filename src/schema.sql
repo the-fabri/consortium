@@ -18,6 +18,11 @@ CREATE TABLE IF NOT EXISTS agy_recovery(
     member INTEGER PRIMARY KEY REFERENCES members ON DELETE CASCADE,
     paused INTEGER NOT NULL DEFAULT 0
 );
+-- Only the latest Claude Code hook for a membership may wake the session.
+CREATE TABLE IF NOT EXISTS claude_watch(
+    member INTEGER PRIMARY KEY REFERENCES members ON DELETE CASCADE,
+    token TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS messages(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     sender INTEGER NOT NULL REFERENCES members ON DELETE CASCADE,

@@ -54,7 +54,10 @@ async fn deliver(path: &Path, job: &Job) -> Outcome {
 
 pub async fn run(harness: &str, executable: &Path) -> Result<()> {
     store::validate(harness)?;
-    ensure!(!matches!(harness, "codex" | "agy"), "reserved harness");
+    ensure!(
+        !matches!(harness, "codex" | "agy" | "claude"),
+        "reserved harness"
+    );
     let path = executable.canonicalize()?;
     ensure!(path.is_file(), "expected an executable file");
     let mut db = store::open()?;

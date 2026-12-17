@@ -188,6 +188,13 @@ fn doctor(v: &Value, s: &Style) -> String {
             "cstm --session agy:ID listen --status"
         ));
     }
+    let claude = &v["claude"];
+    r.section("Claude Code", &claude["version"]);
+    if claude["version"].is_null() {
+        r.check("CLI", false, "Unavailable");
+    }
+    r.installed("Skill", &claude["skill"]);
+    r.installed("Hooks", &claude["hooks"]);
     let summary = match r.warnings {
         0 => s.ok("✓ All checks passed"),
         1 => s.warn("! 1 issue"),
@@ -214,7 +221,12 @@ fn doctor(v: &Value, s: &Style) -> String {
         if codex["socket_reachable"] != true {
             lines.push("  Check the Codex App Server and CSTM_CODEX_SOCKET.".into());
         }
-        if v["skill"] != true || codex["mcp"] != true || agy["hooks"] != true {
+        if v["skill"] != true
+            || codex["mcp"] != true
+            || agy["hooks"] != true
+            || claude["hooks"] != true
+            || claude["skill"] != true
+        {
             lines.push(format!(
                 "  Review integration options with {}.",
                 s.accent("cstm setup --help")
@@ -405,6 +417,7 @@ pub fn render(command: &Command, v: &Value) -> String {
             for (key, label) in [
                 ("codex_mcp", "Codex MCP configured"),
                 ("agy_hooks", "Antigravity hooks configured"),
+                ("claude_hooks", "Claude Code skill and hooks configured"),
                 ("service_requested", "User service enabled and running"),
             ] {
                 if v[key] == true {

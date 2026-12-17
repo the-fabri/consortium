@@ -1,3 +1,4 @@
+mod claude;
 use crate::{Harness, codex, home, state_path};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -16,6 +17,7 @@ const UNIT: &str = "cstm.service";
 
 struct Paths {
     skill: PathBuf,
+    claude: PathBuf,
     hooks: PathBuf,
     unit: PathBuf,
     exe: String,
@@ -32,6 +34,9 @@ impl Paths {
             .map_err(|_| anyhow::anyhow!("expected UTF-8 executable path"))?;
         ensure!(!exe.chars().any(char::is_control), "invalid binary path");
         Ok(Self {
+            claude: env::var_os("CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| user.join(".claude")),
             skill: user.join(".agents/skills/consortium/SKILL.md"),
             hooks: user.join(".gemini/config/hooks.json"),
             unit: config.join("systemd/user").join(UNIT),
@@ -40,6 +45,12 @@ impl Paths {
     }
     fn quoted_exe(&self) -> String {
         format!("'{}'", self.exe.replace('\'', "'\"'\"'"))
+    }
+    fn claude_hooks(&self) -> Value {
+        crate::claude::hooks(&self.quoted_exe())
+    }
+    fn claude_skill(&self) -> PathBuf {
+        self.claude.join("skills/consortium/SKILL.md")
     }
     fn group(&self) -> Value {
         crate::agy::hook_group(&self.quoted_exe())
@@ -154,8 +165,10 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
     let paths = Paths::get()?;
     let (_lock, manifest, mut state) = managed()?;
     let skill = read(&paths.skill)?;
-    let agy = !matches!(harness, Some(Harness::Codex));
-    let codex = !matches!(harness, Some(Harness::Agy));
+    let agy = matches!(harness, None | Some(Harness::Agy));
+    let codex = matches!(harness, None | Some(Harness::Codex));
+    let claude = matches!(harness, None | Some(Harness::Claude));
+    let claude_plan = claude.then(|| claude::plan(&paths, &state)).transpose()?;
     ensure!(
         skill.is_none()
             || skill.as_deref() == Some(SKILL)
@@ -223,6 +236,9 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
         state["skill"] = json!(SKILL);
         save(&manifest, &state)?;
     }
+    if let Some(plan) = claude_plan {
+        plan.apply(&paths, &manifest, &mut state)?;
+    }
     if add_mcp {
         codex_change(&["add", "consortium", "--", &paths.exe, "mcp"])?;
         let new = mcp()?.context("MCP registration missing")?;
@@ -261,7 +277,9 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
         std::os::unix::net::UnixStream::connect(socket)
             .context("service started but control socket is unavailable; run cstm doctor")?;
     }
-    Ok(json!({"skill":paths.skill,"codex_mcp":codex,"agy_hooks":agy,"service_requested":service}))
+    Ok(
+        json!({"skill":paths.skill,"codex_mcp":codex,"agy_hooks":agy,"claude_hooks":claude,"service_requested":service}),
+    )
 }
 
 pub fn uninstall() -> Result<Value> {
@@ -269,11 +287,23 @@ pub fn uninstall() -> Result<Value> {
     let (_lock, manifest, mut state) = managed()?;
     let mut removed = Vec::new();
     let mut preserved = Vec::new();
-    for key in ["unit", "mcp", "hooks", "skill"] {
+    for key in [
+        "unit",
+        "mcp",
+        "hooks",
+        "claude_hooks",
+        "claude_skill",
+        "skill",
+    ] {
         if state.get(key).is_none() {
             continue;
         }
+        if key.starts_with("claude_") && state["claude_dir"] != json!(paths.claude) {
+            preserved.push(key);
+            continue;
+        }
         let changed = match key {
+            "claude_hooks" => claude::remove_hooks(&paths, &state[key])?,
             "mcp" => match mcp()? {
                 None => false,
                 Some(v) if state[key] == v => {
@@ -305,7 +335,10 @@ pub fn uninstall() -> Result<Value> {
                 }
             }
             _ => {
-                let file = if key == "unit" {
+                let claude_skill = paths.claude_skill();
+                let file = if key == "claude_skill" {
+                    &claude_skill
+                } else if key == "unit" {
                     &paths.unit
                 } else {
                     &paths.skill
@@ -330,6 +363,9 @@ pub fn uninstall() -> Result<Value> {
             preserved.push(key)
         } else {
             state.as_object_mut().unwrap().remove(key);
+            if state.get("claude_hooks").is_none() && state.get("claude_skill").is_none() {
+                state.as_object_mut().unwrap().remove("claude_dir");
+            }
             removed.push(key);
             save(&manifest, &state)?;
         }
@@ -380,7 +416,10 @@ pub async fn doctor() -> Result<Value> {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .filter(|v| !v.is_empty())
     };
+    let mut claude = claude::inspect(&p);
+    claude["version"] = json!(version("claude"));
     Ok(json!({
+        "claude":claude,
         "version":env!("CARGO_PKG_VERSION"),"binary":p.exe,"state":dir,
         "database_readable":db,"state_private":dir.metadata().is_ok_and(|m| m.permissions().mode()&0o077==0),
         "skill":read(&p.skill)?.as_deref()==Some(SKILL),

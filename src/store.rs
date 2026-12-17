@@ -107,7 +107,7 @@ pub fn execute(db: &mut Connection, sid: Option<&str>, cmd: Command) -> Result<V
         }
         Remove { name, alias } => leave(db, find(db, "room=? AND alias=?", [name, alias])?)?,
         other => {
-            let sid = sid.context("no session; supply --session codex:ID or agy:ID")?;
+            let sid = sid.context("no session; supply --session codex:ID, agy:ID or claude:ID")?;
             let (h, id) = sid.split_once(':').context("invalid session")?;
             validate(h)?;
             validate(id)?;
@@ -249,6 +249,16 @@ pub fn listener_started(db: &Connection, member: i64) -> Result<()> {
 // a rapid leave and rejoin of the same harness conversation.
 pub fn claim(db: &mut Connection, harness: &str, member: Option<i64>) -> Result<Option<Job>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = claim_in(&tx, harness, member)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub fn claim_in(
+    tx: &rusqlite::Transaction<'_>,
+    harness: &str,
+    member: Option<i64>,
+) -> Result<Option<Job>> {
     tx.execute(
         "UPDATE messages SET state='unknown' WHERE state='sending' AND due<=unixepoch()",
         [],
@@ -289,7 +299,6 @@ pub fn claim(db: &mut Connection, harness: &str, member: Option<i64>) -> Result<
     } else {
         None
     };
-    tx.commit()?;
     Ok(result)
 }
 pub fn finish(db: &Connection, id: i64, result: Outcome) -> Result<()> {

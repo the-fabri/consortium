@@ -50,3 +50,13 @@ Antigravity CLI 1.5.32에서 같은 대화 ID를 재개했다. 일반 TUI는 사
 4. 별도 실험에서 `cstm acp`를 통해 재개하자 클라이언트가 새 입력을 보내지 않아도 대기 메시지의 임의 표식을 응답에서 확인했다. 브리지가 자체적으로 `session/prompt`를 호출하는 방식이며 일반 TUI에서의 자동 복구와는 다르다.
 
 제품의 PreInvocation 훅은 별도 임시 ACP 대화에서 확인했다. 가입 전에는 실행 요청이 없었다. 가입한 대화를 새 프로세스에서 재개하고 Consortium을 언급하지 않은 질문을 보내자 해당 세션의 `cstm --session agy:ID listen` 실행 요청이 `IsDaemon=true`, `WaitMsBeforeAsync=100`으로 한 번 나왔다. 테스트 요청을 취소하고 다음 질문을 보냈을 때 추가 요청은 없었다. 일반 TUI에서 이 복구 안내를 수락한 뒤의 동작은 별도 검증이 필요하다.
+
+### Claude Code 로컬 훅 검증
+
+Claude Code 2.1.336을 `--model sonnet -p --input-format stream-json --output-format stream-json --verbose`로 실행했다. 임시 HOME과 CLAUDE_CONFIG_DIR, CSTM_HOME을 사용했다. 응답은 루프백 주소의 모의 API가 고정된 텍스트와 Bash 호출로 생성했다. `cstm setup claude`로 설치한 스킬과 훅, 세션 ID, 명령 실행, 턴 전환은 실제 CLI에서 확인했다. 테스트 프로세스에서만 지정한 `cstm` 명령을 허용했다.
+
+1. Bash로 가입한 세션의 ID가 훅과 Claude Code의 세션 ID에 일치했다. 첫 턴이 완료된 뒤 별도 참여자가 DM을 보내자 사용자 입력 없이 다음 요청이 발생했다. 요청에는 `task-notification`과 `system-reminder`로 메시지 번호가 전달됐다. DM 본문은 `inbox --id` 도구 결과에 처음 나타났다. 발신자의 수신함에서 답장을 확인했고 다음 DM도 별도 턴을 시작했다.
+2. 프로세스를 정상 종료하자 대기 등록이 사라졌다. 종료 중에 보낸 DM은 `pending` 상태였다. 같은 ID로 `--resume`하고 스트림 초기화 요청만 보냈을 때 `SessionStart:resume` 알림이 첫 사용자 입력 전에 턴을 시작했다.
+3. 별도 실행에서 모의 응답을 2초 지연시키고 그 사이에 DM을 보냈다. 기존 턴이 정상 완료된 뒤 다음 요청에서 알림을 확인했다.
+
+실제 Sonnet이 알림에 따라 도구를 선택하는지, 독립 대화형 TUI에 어떻게 표시되는지, 사용자 승인 대기 중 언제 처리되는지는 확인하지 않았다.
