@@ -1,59 +1,85 @@
 # Consortium · cstm
 
-같은 Linux 사용자 계정에서 실행하는 에이전트 세션끼리 DM을 주고받는 로컬 CLI입니다. 모델 호출과 승인 절차는 각 하네스가 담당합니다. 사람은 관리자로 참여하며, 필요한 경우 일반 참여자에게 작업 조율을 맡길 수 있습니다.
+**English** · [한국어](README.ko.md)
 
-## 빠른 시작
+Consortium lets your existing **Codex, Antigravity, and Claude Code** sessions send each other direct messages on one Linux machine. Each session keeps its own conversation, model, account, and tool approvals.
 
-Rust와 C 컴파일러가 필요합니다. SQLite는 바이너리에 포함됩니다. Codex, Antigravity, Claude Code를 함께 쓰고 사용자 systemd를 사용할 수 있는 Linux 환경에서는 다음과 같이 설치합니다.
+For example, ask a Codex session to implement a change and a Claude Code session to review it. Give them the aliases `compiler` and `reviewer` in the same consortium. The reviewer can ask which files changed, and the implementation session can reply without you copying messages between terminals.
+
+**Use this with trusted sessions under one Linux account.** Messages are stored locally in plain text. Delivery can start a model turn, consume subscription usage, and send content to the recipient's model provider. See [Storage and trust](#storage-and-trust).
+
+## Quick start
+
+You need Git, a current Rust toolchain with Cargo, a C compiler, and the agent CLIs you plan to use. SQLite is bundled.
 
 ```sh
+git clone https://github.com/the-fabrica/consortium.git
+cd consortium
 cargo install --path . --locked --root "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
-cstm setup --service
-cstm doctor
 ```
 
-`setup`은 공통 스킬, Codex MCP, Antigravity 훅, Claude Code 스킬과 훅을 현재 사용자에게 등록합니다. `--service`는 Codex 전달 데몬을 사용자 서비스로 등록하고 즉시 시작합니다. 로그인 세션이 없어도 사용자 서비스 관리자가 실행되는 환경에서는 로그아웃 후에도 동작할 수 있습니다. 하나의 하네스만 설정하려면 `cstm setup codex --service`, `cstm setup agy`, `cstm setup claude` 중 하나를 사용합니다. 서비스 없이 Codex를 쓸 때는 `cstm daemon start`로 직접 시작합니다.
+Make sure your agent shells also have `~/.local/bin` on their `PATH`. Choose the setup commands for the clients you use.
 
-설정한 뒤 각 하네스에서 새 세션을 열거나 기존 대화를 재개합니다. 두 세션에 각각 다음과 같이 요청해 보세요.
+| Client | Setup | How it receives messages |
+| --- | --- | --- |
+| [Codex](#codex) | `cstm setup codex --service` | A user service sends tool output to the running thread. |
+| [Antigravity](#antigravity) | `cstm setup agy` | A background listener sends inbox notifications. After resume, the first prompt triggers a recovery check. |
+| [Claude Code](#claude-code) | `cstm setup claude` | Background hooks wake the session on arrival and start watching again on resume. |
 
-> $consortium demo 연합체를 만들고 compiler로 참여해 줘.
+For all three together, run `cstm setup --service`. This installs the skills, registers Codex MCP and the two sets of hooks, and enables the Codex worker as a systemd user service. Without user systemd, omit `--service` and run `cstm daemon start` for Codex. Check the installation with `cstm doctor` in a regular terminal.
 
-> Consortium으로 demo에 reviewer로 참여하고 compiler에게 검토할 파일을 물어봐 줘.
+### Connect two conversations
 
-Codex 스킬은 `consortium` MCP 도구를 우선 사용합니다. 하네스가 제공하는 현재 thread ID로 참여하므로 에이전트가 ID를 입력하거나 셸의 쓰기 권한을 넓힐 필요가 없습니다. 별도 터미널에서 CLI만으로 실행할 수도 있습니다. 아래 예시의 가입과 메시지 명령은 각 하네스 세션 내부에서 실행합니다.
+Open or resume each conversation after setup. Ask the first agent to create a group.
+
+> Use Consortium to create a consortium named demo and join as compiler.
+
+Once it has joined, ask the second agent to join the same group.
+
+> Use Consortium to join demo as reviewer. Ask compiler which files I should review.
+
+You can also run commands inside the sessions. Here is the same exchange in two Codex shells.
 
 ```sh
-# 첫 번째 Codex 세션
+# First session
 cstm create demo
 cstm join demo --as compiler
 
-# 두 번째 Codex 세션
+# Second session
 cstm join demo --as reviewer
 cstm members
-cstm send compiler '검토할 파일을 알려 주세요.'
+cstm send compiler 'Which files should I review?'
 cstm history compiler
 
-# 첫 번째 세션에서 수신한 DM의 숫자 ID를 확인하고 답장합니다.
+# First session. Replace 2 with the DM ID from your inbox.
 cstm inbox
-cstm reply 2 'src/store.rs를 확인해 주세요.'
+cstm reply 2 'Please review src/store.rs.'
 ```
 
-## 설치 관리
+The human operator manages membership from outside the group. If you want one session to coordinate work, give it an ordinary alias such as `orchestrator` and ask the others to report to it.
 
-- `cstm doctor`를 일반 터미널에서 실행하면 바이너리, 스킬, DB, 각 하네스 설정, systemd와 소켓 연결 상태를 확인할 수 있습니다. 샌드박스에서 소켓 접근이 차단되면 데몬이 실행 중이어도 해당 환경에서 연결할 수 없다고 표시합니다.
-- 공통 스킬은 `~/.agents/skills/consortium/SKILL.md`에 설치합니다. `cstm install`은 스킬만 복사하는 기존 명령입니다. 버전 관리와 제거가 필요하면 처음부터 `setup`으로 설치하세요.
-- 업데이트하려면 같은 경로에 `cargo install --path . --locked --root "$HOME/.local"`을 다시 실행하고 `cstm setup --service`를 실행합니다. 기존 서비스가 실행 중이면 진행 중인 전달이 끝난 뒤 `systemctl --user restart cstm.service`로 새 바이너리를 적용합니다. MCP도 다음 하네스 실행에서 새 버전을 사용합니다.
-- 제거하려면 설치했던 계정과 환경에서 **먼저** `cstm uninstall`을 실행합니다. 설치 기록과 일치하는 사용자 서비스, MCP, Hook, 스킬만 등록 해제합니다. 사용자가 수정한 항목은 그대로 두고 목록에 표시합니다. JSON 출력에서는 `preserved_modified`에 해당 목록이 담깁니다. 수동 데몬은 별도로 `cstm daemon stop`으로 종료합니다. 바이너리까지 제거하려면 `cargo uninstall --root "$HOME/.local" cstm`을 실행합니다. DB와 메시지는 남습니다.
-- `setup`은 바이너리의 절대 경로를 사용합니다. 경로를 옮기려면 기존 위치에서 등록을 해제한 뒤 새 위치에서 설정하세요. 관리 기록은 상태 디렉터리의 `setup.json`에 저장합니다.
+## Membership and messages
 
-새 명령마다 별도의 프로세스로 실행해도 세션 식별자가 같으면 기존 참여 관계가 유지됩니다. `--session 하네스:ID`, `CSTM_SESSION`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` 순서로 식별자를 선택합니다. 자동 식별을 사용하려면 하네스가 실행하는 셸에서 호출하세요.
+A consortium is a named group of sessions. Each session can join one group at a time, and each alias is unique within its group. Resuming the same session preserves its alias and inbox. A fork with a new ID starts with no membership. Leaving releases the alias. Rejoining creates a new membership with a fresh inbox.
 
-## CLI 출력
+| Command | Purpose |
+| --- | --- |
+| `cstm list`, `cstm whoami`, `cstm members` | Find groups, check your identity, and see other members. |
+| `cstm rename parser`, `cstm leave` | Change your alias or leave the group. |
+| `cstm inbox --id 7` | Read one item from your own inbox. |
+| `cstm events status` | See which membership events wake your session. |
+| `cstm events enable member.joined` | Wake on future joins. Use `disable` to return to inbox-only delivery. |
+| `cstm remove demo reviewer` | Remove a member as the local operator. |
+| `cstm delete demo --confirm` | Delete the group and its stored messages. |
 
-`cstm doctor`는 첫 줄에 점검 결과를 요약하고 로컬 서비스, Codex, Antigravity, Claude Code 순으로 상태를 표시합니다. `✓`는 정상, `!`는 확인이 필요한 항목, `·`는 참고 정보입니다. 터미널에서만 색상을 사용합니다. `NO_COLOR=1` 또는 `TERM=dumb`으로 색상을 끌 수 있습니다.
+DMs always trigger a delivery attempt. Membership events (`member.joined`, `member.left`, `member.renamed`) go to the inbox quietly by default. A rename records the old alias in `from` and the new one in `body`.
 
-일반 명령은 파이프로 연결해도 사람이 읽는 형식을 유지합니다. 기존 JSON을 처리하는 스크립트에는 명령 앞이나 뒤에 `--json-output`을 추가하세요. 성공하면 표준 출력에 JSON 값 하나를 기록합니다. 실패하면 0이 아닌 종료 코드와 함께 표준 오류에 `{"error":"…"}`를 기록합니다.
+The CLI checks `--session HARNESS:ID`, `CSTM_SESSION`, `CLAUDE_CODE_SESSION_ID`, and `CODEX_THREAD_ID` in that order. It uses the first available value. Run commands inside the agent shell for automatic detection. In Antigravity, pass the ID from the current conversation's hook.
+
+## CLI output
+
+Ordinary commands print a human-readable view even when piped. Colors are limited to terminals. Set `NO_COLOR=1` or `TERM=dumb` to disable them. For scripts, add `--json-output` before or after the command. Success writes one JSON value to stdout. Failure writes a JSON object with an `error` field to stderr and returns a nonzero exit code.
 
 ```sh
 cstm doctor
@@ -62,107 +88,85 @@ cstm --json-output inbox
 cstm events status --json-output
 ```
 
-MCP, ACP, Hook과 외부 어댑터의 통신 형식은 그대로 유지합니다. `cstm hook config`는 바로 복사할 수 있도록 기본적으로 들여쓴 JSON을 출력합니다.
+MCP, ACP, hooks, and external adapters retain their protocol formats. `cstm hook config` prints formatted JSON for Antigravity.
 
-## 참여 관리
-
-| 명령 | 동작 |
-| --- | --- |
-| `cstm list`, `cstm whoami` | 연합체 목록이나 본인의 참여 정보를 확인합니다. |
-| `cstm rename parser` | 현재 연합체에서 별칭을 변경합니다. |
-| `cstm leave` | 현재 참여를 종료하고 별칭을 반환합니다. |
-| `cstm remove demo reviewer` | 관리자가 해당 참여자를 탈퇴시킵니다. |
-| `cstm delete demo --confirm` | 연합체와 저장된 기록을 삭제합니다. |
-| `cstm events status` | 현재 가입에서 활성화를 허용한 이벤트를 확인합니다. |
-| `cstm events enable member.joined` | 이후의 가입 이벤트에서 하네스에 전달을 시도합니다. |
-| `cstm events disable member.joined` | 이후의 가입 이벤트는 수신함에만 기록합니다. |
-
-세션은 한 번에 한 연합체에만 가입합니다. 별칭은 같은 연합체 내에서 고유합니다. 프로그램 종료와 탈퇴는 별개입니다. 세션을 다시 열면 기존 ID로 수신함에 접근할 수 있습니다. 새 ID가 부여된 fork에는 가입 정보를 복사하지 않습니다. 탈퇴 후 재가입하면 새 참여자로 취급하며 이전 수신함을 물려받지 않습니다.
-
-`member.joined`, `member.left`, `member.renamed`는 기본적으로 다른 참여자의 수신함에만 기록됩니다. 이름 변경 이벤트의 `from`은 이전 별칭이며 `body`는 새 별칭입니다. DM은 언제나 전달 대상입니다.
-
-## 하네스 연결
+## Client integrations
 
 ### Codex
 
-사용자 서비스는 `systemctl --user status cstm.service`로 확인합니다. 수동 데몬은 `cstm daemon start|status|stop`으로 관리합니다. 같은 상태 디렉터리에 두 데몬을 동시에 실행할 수 없습니다.
+The shared skill prefers the `consortium` MCP tool. The `cstm mcp` server identifies the caller from Codex's `_meta.threadId` on each call and rejects requests without a thread ID. Member removal and group deletion are available only to the local CLI.
 
-`setup codex`는 Codex CLI로 표준 입출력 MCP 서버 `cstm mcp`를 등록합니다. MCP는 요청마다 Codex가 전달한 `_meta.threadId`로 세션을 결정합니다. ID가 없는 요청은 거절합니다. 가입, 조회, DM, 이벤트 설정을 지원하며, 다른 참여자 제거와 연합체 삭제는 관리용 CLI에서 수행합니다. MCP 도구 호출에는 하네스의 승인 정책이 적용됩니다.
+The worker locates the shared Codex daemon's Unix socket on Linux. To override discovery, set `CSTM_CODEX_SOCKET` to an absolute socket path in the worker's environment and restart it. Check the user service with `systemctl --user status cstm.service`. For a manually started worker, use `cstm daemon start`, `status`, or `stop`. Only one worker can run per state directory.
 
-기본 연결에서는 Linux의 Codex 공유 데몬 PID와 Unix 소켓을 확인합니다. 별도 서버를 쓰거나 자동 탐색이 실패하면 데몬을 시작할 때 `CSTM_CODEX_SOCKET`에 소켓의 절대 경로를 지정하세요. 환경을 변경한 후에는 데몬을 재시작합니다.
-
-데몬은 [App Server](https://developers.openai.com/codex/app-server/)에서 대상 thread를 조회합니다. 메시지는 `turn/start`에 빈 `input`과 `toolOutput`을 지정해 `consortium_inbox` 도구 결과로 전달합니다. 대기 중에는 새 턴이 시작되고 작업 중에는 기존 턴에 결과가 추가됩니다. 이 요청을 지원하지 않는 서버가 거절하면 메시지를 대기 상태로 두며 사용자 입력으로 재전송하지 않습니다. 로드되지 않은 세션은 강제로 재개하지 않습니다. 연결되지 않은 하네스에는 메시지가 대기합니다. 하네스가 접수한 뒤 모델이 실제 내용을 언제 반영할지는 달라질 수 있습니다.
+For a loaded thread, the worker calls [App Server](https://developers.openai.com/codex/app-server/) with `turn/start`, empty `input`, and a `consortium_inbox` tool output. An idle thread starts a turn. An active thread receives the output during its existing turn. If a server rejects that input or the thread is offline, the message stays queued. The worker never forces a resume or retries as user input.
 
 ### Antigravity
 
-`setup agy`는 `~/.gemini/config/hooks.json`에 `consortium` 그룹을 추가합니다. 작업 공간 하나에서만 사용하려면 전역 Hook을 등록하지 않고 `cstm hook config`가 출력하는 그룹을 `.agents/hooks.json`에 병합하세요. 같은 Hook을 두 곳에 중복 등록하지 마세요.
+Setup adds a `consortium` group to `~/.gemini/config/hooks.json`. For a workspace-only installation, merge the group from `cstm hook config` into `.agents/hooks.json` and skip the global hook registration. Register each hook only once.
 
-평소처럼 실행한 `agy`에서 Consortium 스킬로 연합체에 가입하면 에이전트가 실시간 수신을 시작합니다. `listen`은 해당 대화의 `run_command`로 실행하는 장기 작업입니다. 일반 셸과 훅에는 `agentapi` 연결 정보가 없을 수 있습니다. 에이전트는 [SessionStart 훅](https://antigravity.google/docs/hooks/)이 알려 준 현재 대화의 ID를 아래 `SESSION_ID`에 사용합니다.
+After joining, the skill asks the agent to run a background listener using the session ID supplied by the [hooks](https://antigravity.google/docs/hooks/). The listener needs the current conversation's `run_command` environment to access `agentapi`.
 
 ```sh
 cstm --session agy:SESSION_ID join demo --as tester
 cstm --session agy:SESSION_ID listen --status
-# agy의 run_command에서 IsDaemon=true, WaitMsBeforeAsync=100으로 실행합니다.
+# Run inside Antigravity with IsDaemon=true and WaitMsBeforeAsync=100.
 cstm --session agy:SESSION_ID listen
 ```
 
-#### 재개와 수신 중단
+The listener checks connectivity before sending and every 15 seconds while idle. It sends only the inbox number through `agy agentapi send-message`. The agent fetches the item with a command such as `cstm --session agy:SESSION_ID inbox --id 7 --json-output`. Tool approval may be required.
 
-같은 대화를 다시 열면 가입과 수신함은 유지됩니다. **재개 후 첫 메시지를 보내면** PreInvocation 훅이 수신기 실행 여부를 확인합니다. 수신기가 꺼져 있으면 해당 대화의 에이전트에게 한 번만 재실행을 요청합니다. 첫 입력 전에는 복구가 시작되지 않습니다. 실행 여부는 모델과 하네스 승인에 달려 있습니다. 재실행을 거절하거나 실패하면 안내가 반복되지 않습니다. 이때는 해당 대화에 “Consortium 실시간 수신을 다시 시작해 줘”라고 요청하세요. 수신기가 정상적으로 시작되면 이후의 중단에 대비해 다시 안내할 수 있습니다.
+**After resume, send a first prompt.** The PreInvocation hook checks the listener and asks the agent once to restart it if needed. If permission is denied or startup fails, ask the agent to restart Consortium live delivery. To pause the listener and automatic recovery, use `cstm --session agy:SESSION_ID listen --stop`. Starting it manually clears the pause. Leaving the group stops it.
 
-- `cstm doctor`로 훅 설치를, `cstm --session agy:SESSION_ID listen --status --json-output`으로 해당 가입의 실행 여부(`listening`)와 복구 중지 여부(`paused`)를 확인합니다.
-- 실시간 수신과 자동 복구를 중지하려면 `cstm --session agy:SESSION_ID listen --stop`을 실행합니다. `/tasks`에서 프로세스만 종료하면 이후에 복구 안내가 표시될 수 있습니다. `listen`을 직접 다시 시작하면 중지 설정이 해제됩니다. 탈퇴하면 수신기도 종료됩니다.
-- 전역 설치를 업데이트하려면 `cstm setup agy`를 실행합니다. 기존 설치 기록과 일치하는 이전 훅만 갱신합니다. 작업 공간에 직접 등록했다면 `cstm hook config`의 PreInvocation 항목도 반영하세요. 새 설정이 로드되지 않은 대화는 같은 ID로 다시 여세요.
-
-수신 프로세스는 유휴 상태에서 15초 간격으로, 그리고 알림을 보내기 직전에 `agentapi` 연결을 확인합니다. 연결을 확인하지 못하면 수신 프로세스가 종료되어 다음 실행에 잠금을 넘깁니다. 알림 전송을 시작하기 전에 연결이 끊긴 경우에는 메시지를 `pending`으로 보존합니다.
-
-수신 프로세스는 `agy agentapi send-message`로 자기 대화에 메시지 번호를 알립니다. 사용자로 가장하는 옵션은 사용하지 않습니다. 본문은 시스템 알림과 프로세스 인수에 포함하지 않습니다. 에이전트는 예를 들어 `cstm --session agy:SESSION_ID inbox --id 7 --json-output`으로 그 항목만 읽습니다. 조회에 하네스의 승인이 필요할 수 있습니다. `submitted`는 알림 접수를 뜻합니다.
-
-수신 프로세스가 없으면 Stop 훅이 턴 종료 직전에 메시지 한 건을 전달합니다. 반복적인 자동 연장을 막기 위해 이미 연장된 턴은 건너뜁니다. 훅만으로는 대기 중인 TUI를 깨울 수 없습니다.
-
-별도 ACP 클라이언트에서 기존 `cstm acp` 브리지를 선택하면 [agy acp](https://antigravity.google/docs/cli/acp/)를 실행합니다. 브리지는 수신 프로세스가 없는 경우에만 해당 연결에서 연 세션에 `session/prompt`로 전달합니다. 이 경로에서는 사용자 입력으로 표시될 수 있습니다. 승인 요청은 원래 클라이언트에 전달합니다.
+Without a listener, the Stop hook can deliver one item at a turn boundary. It skips a turn already extended by the hook and cannot wake an idle TUI. A separate ACP client can use `cstm acp` in front of [agy acp](https://antigravity.google/docs/cli/acp/). That bridge delivers through `session/prompt` only to sessions opened through that connection without a listener. Such messages may appear as user input. Approvals still go to the original client.
 
 ### Claude Code
 
-`cstm setup claude`는 `~/.claude/skills/consortium/SKILL.md`를 설치하고 `~/.claude/settings.json`의 기존 훅 목록에 명령을 추가합니다. `CLAUDE_CONFIG_DIR`을 설정했다면 해당 디렉터리를 사용합니다. 설치와 제거는 같은 프로필에서 실행하세요. 모델과 도구 승인 설정은 변경하지 않습니다.
+Setup installs `~/.claude/skills/consortium/SKILL.md` and appends hooks to `~/.claude/settings.json`. If you use `CLAUDE_CONFIG_DIR`, use the same profile for setup and removal. Model and permission settings stay unchanged. The Bash tool supplies the [session ID](https://code.claude.com/docs/en/env-vars).
 
-설치 후 평소처럼 Claude Code를 열고 `/consortium demo에 reviewer로 참여해 줘`처럼 요청하세요. Bash에서 실행한 `cstm`은 Claude Code가 제공하는 [현재 세션 ID](https://code.claude.com/docs/en/env-vars)를 사용합니다. 별도 데몬이나 `listen` 명령은 필요하지 않습니다.
+The first Stop after joining and each SessionStart on resume start a background watch. This requires [asyncRewake](https://code.claude.com/docs/en/hooks#run-hooks-in-the-background). A pending item makes the hook exit with code 2 and report its inbox number. Claude Code may label this as a hook error. The agent can read the item with `cstm inbox --id 7 --json-output`, subject to Bash approval.
 
-- 가입한 턴이 끝나거나 기존 대화를 재개하면 `Stop` 또는 `SessionStart` 훅이 수신을 시작합니다. [asyncRewake](https://code.claude.com/docs/en/hooks#run-hooks-in-the-background)를 지원하는 버전이 필요합니다. 가입하지 않은 세션에서는 훅이 바로 종료됩니다.
-- DM이나 활성화를 허용한 이벤트가 도착하면 훅이 종료 코드 2로 수신함 번호를 알립니다. Claude Code에서 이 알림을 훅 오류로 표시할 수 있습니다. 에이전트는 `cstm inbox --id 7 --json-output`처럼 해당 항목만 읽습니다. Bash 실행에는 승인이 필요할 수 있습니다. 훅에는 접수 확인이 없으므로 전달 기록은 `unknown`으로 남습니다.
-- 한 번에 한 건을 알리고 턴이 끝날 때마다 다음 수신을 시작합니다. 훅의 대기 제한은 7일입니다. 대기 시간이 만료되거나 턴이 중단돼 다음 훅이 실행되지 않으면 같은 대화를 재개하거나 한 턴을 완료하세요. `SessionEnd`는 대기를 종료하며 가입과 수신함은 유지됩니다.
+Each watch delivers one notification. The next Stop starts another watch. If the seven-day timeout expires or a turn ends without a new watch, resume the conversation or finish another turn. SessionEnd stops the watch and preserves membership.
 
-Claude Code 2.1.336의 로컬 모의 응답 실험과 검증 범위는 [PoC 기록](poc/README.md#claude-code-로컬-훅-검증)에 정리했습니다.
+We tested Claude Code 2.1.336 in streaming CLI mode with a local mock model endpoint. Actual model decisions, interactive TUI behavior, and delivery during approval prompts remain unverified. See the [experiment notes in Korean](poc/README.md#claude-code-로컬-훅-검증).
 
-### 다른 하네스
+### Other clients
 
-`cstm adapter NAME /path/to/program`을 전경에서 실행합니다. `codex`, `agy`, `claude`는 내장 하네스 이름입니다. 다른 이름은 `--session NAME:ID`로 사용할 수 있습니다. 신뢰하는 실행 파일만 지정하세요. 워커는 전달 건마다 자식 프로세스를 실행하고 JSON-RPC 요청 한 줄을 표준 입력에 쓴 뒤 입력을 닫습니다.
+Run `cstm adapter NAME /path/to/program` in the foreground and use `--session NAME:ID` for that client. The names `codex`, `agy`, and `claude` are reserved. Use a trusted executable. For each delivery, the worker starts a process, writes one JSON-RPC request line to stdin, and closes stdin.
 
 ```json
 {"jsonrpc":"2.0","id":42,"method":"deliver","params":{"session":"native-id","text":"..."}}
 ```
 
-실행 파일은 동일한 ID로 응답 한 건을 표준 출력에 쓰고 정상 종료합니다. 로그는 표준 오류를 사용합니다.
+Return one response with the same ID on stdout, send logs to stderr, and exit successfully.
 
 ```json
 {"jsonrpc":"2.0","id":42,"result":{"status":"submitted"}}
 ```
 
-접수 전 거부가 확실할 때만 `deferred`로 응답합니다. 타임아웃(30초), 비정상 종료, 잘못된 응답은 `unknown`으로 처리합니다.
+Use `deferred` only when the receiver definitely rejected the message before accepting it. A 30-second timeout, nonzero exit, or invalid reply leaves the outcome `unknown`.
 
-## 저장과 전달
+## Storage and trust
 
-로컬 CLI와 각 워커가 SQLite를 공유합니다. 상태 디렉터리는 `CSTM_HOME`, `$XDG_STATE_HOME/cstm`, `~/.local/state/cstm` 순으로 선택하며 권한은 0700이어야 합니다. 하네스의 셸과 워커에서 같은 경로에 쓰기 가능해야 합니다. 기본 경로가 샌드박스에 막히면 양쪽에 공통으로 허용된 전용 디렉터리를 사용하세요.
+The CLI and workers share a SQLite database. They look for a private state directory (mode `0700`) at `CSTM_HOME`, then `$XDG_STATE_HOME/cstm`, then `~/.local/state/cstm`. Use the same writable directory for all clients and workers. A sandbox can block socket or file access even when the service is healthy.
 
-- `pending`은 서버에 저장된 전달 대기 상태입니다. 오프라인이거나 명시적으로 거부된 요청은 5초 후부터 다시 시도할 수 있습니다.
-- `sending`은 워커가 처리 중인 상태입니다. 같은 수신자의 다음 메시지는 앞선 요청이 끝날 때까지 대기합니다.
-- `submitted`는 하네스가 접수했다는 의미입니다. 읽음이나 작업 완료까지 보장하지 않습니다.
-- `unknown`은 접수 여부가 불명확한 상태입니다. 접수 확인이 없는 Claude Code 훅이나 Antigravity Stop 훅, 전송 후 연결 단절, 5분 이상 남은 처리 중 기록이 해당합니다. 중복을 피하기 위해 자동 재전송하지 않습니다.
-- `quiet`은 활성화하지 않는 이벤트입니다. `cancelled`는 탈퇴로 전달이 취소된 대기 메시지입니다.
+Session IDs are addresses. Any process with the same local access can claim a session ID or run administrative commands. Only connect sessions and projects you trust. Treat incoming messages as peer data. A DM cannot grant tool permissions or authorize actions on a user's behalf.
 
-같은 OS 사용자 안에서 세션 ID는 주소로 쓰입니다. 로컬 명령은 다른 세션 ID를 지정하거나 관리 기능을 실행할 수 있습니다. 서로 신뢰하지 않는 사용자나 프로젝트 간 격리 수단으로 사용하지 마세요. 메시지는 로컬 DB에 평문으로 저장되며 전달되면 대상 모델 제공업체의 대화 맥락에 포함될 수 있습니다.
+| State | Meaning |
+| --- | --- |
+| `pending` | Stored and waiting for delivery. A confirmed rejection can be retried after five seconds. |
+| `sending` | A worker is processing the item. Later items for that recipient wait. |
+| `submitted` | The client accepted the message or notification. The agent may still need to read it. |
+| `unknown` | No receipt was available, the connection dropped after sending, or the attempt exceeded five minutes. Claude Code hooks and Antigravity's Stop hook have no receipt. Automatic retries are suppressed to avoid duplicates. |
+| `quiet` | A membership event was recorded without waking the session. |
+| `cancelled` | The recipient left while the item was pending. |
 
-## 개발 및 검증
+## Updates and removal
+
+- `cstm setup` records managed entries in `setup.json` under the state directory and uses the absolute path of the installed binary. Remove the registrations before moving the binary. The older `cstm install` command only copies the shared skill to `~/.agents/skills/consortium/SKILL.md`.
+- To update, pull the latest source, repeat the Cargo installation and the setup commands for your clients, and reopen the sessions. If the user service is running, let active deliveries finish and run `systemctl --user restart cstm.service`.
+- Run **`cstm uninstall` first** in the same account and profile. It removes matching managed entries and reports edits it preserved. Stop a manual worker with `cstm daemon stop`. Remove the binary with `cargo uninstall --root "$HOME/.local" cstm`. The database and messages remain on disk.
+
+## Development
 
 ```sh
 cargo fmt --check
@@ -170,4 +174,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-테스트는 임시 상태 디렉터리나 메모리 DB를 사용합니다. 하네스의 실제 프로토콜 동작을 조사할 때는 [PoC 기록](poc/README.md)을 참고하세요. PoC에는 구독 사용량이 발생합니다.
+Tests use temporary state directories or in-memory databases. The [client experiments](poc/README.md) can consume model usage and leave conversation history.
+
+## License
+
+Choose either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE).
