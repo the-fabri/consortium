@@ -1,30 +1,32 @@
 mod claude;
-use crate::{Harness, codex, home, state_path};
+#[cfg(target_os = "linux")]
+mod systemd;
+use crate::{Harness, codex, home, platform, state_path};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     env, fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
-use tokio::{net::UnixStream, time::timeout};
+use tokio::time::timeout;
 
 const SKILL: &str = include_str!("../skills/consortium/SKILL.md");
-const UNIT: &str = "cstm.service";
 
 struct Paths {
     skill: PathBuf,
     claude: PathBuf,
     hooks: PathBuf,
+    #[cfg(target_os = "linux")]
     unit: PathBuf,
     exe: String,
 }
 impl Paths {
     fn get() -> Result<Self> {
-        let user = PathBuf::from(env::var_os("HOME").context("missing HOME")?);
+        let user = platform::user_home()?;
+        #[cfg(target_os = "linux")]
         let config = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .unwrap_or(user.join(".config"));
@@ -39,27 +41,29 @@ impl Paths {
                 .unwrap_or_else(|| user.join(".claude")),
             skill: user.join(".agents/skills/consortium/SKILL.md"),
             hooks: user.join(".gemini/config/hooks.json"),
-            unit: config.join("systemd/user").join(UNIT),
+            #[cfg(target_os = "linux")]
+            unit: config.join("systemd/user/cstm.service"),
             exe,
         })
     }
+    #[cfg(unix)]
     fn quoted_exe(&self) -> String {
         format!("'{}'", self.exe.replace('\'', "'\"'\"'"))
     }
     fn claude_hooks(&self) -> Value {
-        crate::claude::hooks(&self.quoted_exe())
+        #[cfg(unix)]
+        return crate::claude::hooks(&self.quoted_exe());
+        #[cfg(windows)]
+        crate::claude::hooks(&self.exe)
     }
     fn claude_skill(&self) -> PathBuf {
         self.claude.join("skills/consortium/SKILL.md")
     }
     fn group(&self) -> Value {
-        crate::agy::hook_group(&self.quoted_exe())
-    }
-    fn service(&self) -> String {
-        let quoted = json!(self.exe.replace('%', "%%").replace('$', "$$"));
-        format!(
-            "[Unit]\nDescription=Consortium local Codex delivery\n\n[Service]\nExecStart={quoted} daemon run\nRestart=on-failure\nRestartSec=5\nUMask=0077\n\n[Install]\nWantedBy=default.target\n"
-        )
+        #[cfg(unix)]
+        return crate::agy::hook_group(&self.quoted_exe());
+        #[cfg(windows)]
+        crate::agy::hook_group(&format!("\"{}\"", self.exe))
     }
 }
 
@@ -110,18 +114,6 @@ fn save(path: &Path, state: &Value) -> Result<()> {
         &serde_json::to_string_pretty(state)?,
     )
 }
-fn systemctl(args: &[&str]) -> Result<()> {
-    let output = Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "systemctl --user {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(())
-}
 fn mcp() -> Result<Option<Value>> {
     let output = Command::new("codex")
         .args(["mcp", "get", "consortium", "--json"])
@@ -162,7 +154,18 @@ fn managed() -> Result<(fs::File, PathBuf, Value)> {
 }
 
 pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
+    ensure!(
+        !service || cfg!(target_os = "linux"),
+        "--service requires Linux with user systemd. Omit it and use cstm daemon start."
+    );
     let paths = Paths::get()?;
+    #[cfg(windows)]
+    if matches!(harness, None | Some(Harness::Agy)) {
+        ensure!(
+            !paths.exe.contains(['%', '!']),
+            "Antigravity hooks require a path without cmd.exe variable expansion"
+        );
+    }
     let (_lock, manifest, mut state) = managed()?;
     let skill = read(&paths.skill)?;
     let agy = matches!(harness, None | Some(Harness::Agy));
@@ -204,32 +207,9 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
             hooks = Some((raw, serde_json::to_string_pretty(&config)? + "\n"));
         }
     }
-    let unit = paths.service();
+    #[cfg(target_os = "linux")]
     if service {
-        ensure!(
-            env::var_os("CSTM_HOME").is_none(),
-            "configure the service from the default state directory"
-        );
-        let current = read(&paths.unit)?;
-        if let Some(value) = current {
-            ensure!(
-                value == unit && state["unit"] == value,
-                "existing systemd unit is unmanaged or changed"
-            );
-        } else {
-            let status = Command::new("systemctl")
-                .args(["--user", "show", UNIT, "-p", "LoadState", "--value"])
-                .output()?;
-            ensure!(
-                String::from_utf8_lossy(&status.stdout).trim() == "not-found",
-                "user bus unavailable or service already exists"
-            );
-            ensure!(
-                std::os::unix::net::UnixStream::connect(state_path()?.join("control.sock"))
-                    .is_err(),
-                "stop the standalone daemon before enabling systemd"
-            );
-        }
+        systemd::check(&paths, &state)?;
     }
     if skill.as_deref() != Some(SKILL) {
         write(&paths.skill, skill.as_deref(), SKILL)?;
@@ -257,25 +237,9 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
         state["hooks"] = paths.group();
         save(&manifest, &state)?;
     }
+    #[cfg(target_os = "linux")]
     if service {
-        if !paths.unit.exists() {
-            write(&paths.unit, None, &unit)?;
-            state["unit"] = json!(unit);
-            save(&manifest, &state)?;
-        }
-        systemctl(&["daemon-reload"])?;
-        systemctl(&["enable", "--now", UNIT])?;
-        systemctl(&["is-active", UNIT])?;
-        // A simple service can be active before the listener is bound.
-        let socket = state_path()?.join("control.sock");
-        for _ in 0..60 {
-            if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        std::os::unix::net::UnixStream::connect(socket)
-            .context("service started but control socket is unavailable; run cstm doctor")?;
+        systemd::enable(&paths, &manifest, &mut state)?;
     }
     Ok(
         json!({"skill":paths.skill,"codex_mcp":codex,"agy_hooks":agy,"claude_hooks":claude,"service_requested":service}),
@@ -303,6 +267,10 @@ pub fn uninstall() -> Result<Value> {
             continue;
         }
         let changed = match key {
+            #[cfg(target_os = "linux")]
+            "unit" => systemd::remove(&paths, &state[key])?,
+            #[cfg(not(target_os = "linux"))]
+            "unit" => true,
             "claude_hooks" => claude::remove_hooks(&paths, &state[key])?,
             "mcp" => match mcp()? {
                 None => false,
@@ -338,21 +306,13 @@ pub fn uninstall() -> Result<Value> {
                 let claude_skill = paths.claude_skill();
                 let file = if key == "claude_skill" {
                     &claude_skill
-                } else if key == "unit" {
-                    &paths.unit
                 } else {
                     &paths.skill
                 };
                 match read(file)? {
                     None => false,
                     Some(text) if state[key] == text => {
-                        if key == "unit" {
-                            systemctl(&["disable", "--now", UNIT])?;
-                        }
                         fs::remove_file(file)?;
-                        if key == "unit" {
-                            systemctl(&["daemon-reload"])?;
-                        }
                         false
                     }
                     _ => true,
@@ -376,20 +336,13 @@ pub fn uninstall() -> Result<Value> {
 pub async fn doctor() -> Result<Value> {
     let p = Paths::get()?;
     let dir = state_path()?;
-    let reachable = async |path: PathBuf| -> Result<()> {
-        timeout(Duration::from_secs(2), UnixStream::connect(path)).await??;
-        Ok(())
+    let daemon_error = match timeout(Duration::from_secs(2), platform::running(&dir)).await {
+        Ok(Ok(true)) => None,
+        Ok(Ok(false)) => Some("daemon is not running".to_owned()),
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(e) => Some(e.to_string()),
     };
-    let daemon_error = reachable(dir.join("control.sock"))
-        .await
-        .err()
-        .map(|e| e.to_string());
-    let socket_error = match codex::socket() {
-        Ok(path) => reachable(path).await,
-        Err(e) => Err(e),
-    }
-    .err()
-    .map(|e| e.to_string());
+    let socket_error = codex::probe().await.err().map(|e| e.to_string());
     let db = rusqlite::Connection::open_with_flags(
         dir.join("state.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -408,22 +361,18 @@ pub async fn doctor() -> Result<Value> {
             .filter(|r| r.status.success())
             .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
     };
-    let service = |op: &str| {
-        Command::new("systemctl")
-            .args(["--user", op, UNIT])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .filter(|v| !v.is_empty())
-    };
+    #[cfg(target_os = "linux")]
+    let service = systemd::status();
+    #[cfg(not(target_os = "linux"))]
+    let service = json!({"active":null,"enabled":null});
     let mut claude = claude::inspect(&p);
     claude["version"] = json!(version("claude"));
     Ok(json!({
         "claude":claude,
         "version":env!("CARGO_PKG_VERSION"),"binary":p.exe,"state":dir,
-        "database_readable":db,"state_private":dir.metadata().is_ok_and(|m| m.permissions().mode()&0o077==0),
+        "database_readable":db,"state_private":platform::private(&dir).unwrap_or(false),
         "skill":read(&p.skill)?.as_deref()==Some(SKILL),
-        "daemon_reachable":daemon_error.is_none(),"daemon_error":daemon_error,"systemd":{"active":service("is-active"),"enabled":service("is-enabled")},
+        "daemon_reachable":daemon_error.is_none(),"daemon_error":daemon_error,"systemd":service,
         "codex":{"version":version("codex"),"mcp":mcp().ok().flatten().is_some_and(|v|matches_mcp(&v,&p.exe)),"socket_reachable":socket_error.is_none(),"socket_error":socket_error},
         "agy":{"version":version("agy"),"hooks":hooks}
     }))

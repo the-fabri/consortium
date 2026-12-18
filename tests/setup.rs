@@ -7,6 +7,8 @@ use std::{
 fn isolated(home: &tempfile::TempDir) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_cstm"));
     c.env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("LOCALAPPDATA", home.path().join(".local/state"))
         .env("CODEX_HOME", home.path().join(".codex"))
         .env_remove("CSTM_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
@@ -185,6 +187,12 @@ fn claude_setup_preserves_existing_hooks_and_settings_and_reverses_cleanly() {
         assert_eq!(result["claude_hooks"], true);
     }
     let settings = read();
+    #[cfg(windows)]
+    {
+        let cmd = &settings["hooks"]["Stop"][1]["hooks"][0];
+        assert_eq!(cmd["args"], json!(["hook", "claude"]));
+        assert!(cmd["command"].as_str().unwrap().ends_with("cstm.exe"));
+    }
     assert_eq!(settings["model"], "custom");
     assert_eq!(settings["hooks"]["Stop"].as_array().unwrap().len(), 2);
     assert_eq!(
@@ -238,4 +246,17 @@ fn claude_setup_refuses_conflicts_and_keeps_operator_edits() {
         serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
         json!({"hooks":{"Stop":settings["hooks"]["Stop"]}})
     );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn unsupported_service_fails_before_writing_settings() {
+    let home = tempfile::tempdir().unwrap();
+    let out = isolated(&home)
+        .args(["setup", "agy", "--service"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("systemd"));
+    assert_eq!(home.path().read_dir().unwrap().count(), 0);
 }

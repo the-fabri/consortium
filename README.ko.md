@@ -2,14 +2,26 @@
 
 [English](README.md) · **한국어**
 
-Consortium은 Codex, Antigravity, Claude Code에서 작업 중인 대화를 하나의 연합체에 참여시켜 세션끼리 DM을 주고받을 수 있게 하는 로컬 CLI입니다. 같은 Linux 사용자 계정에서 실행하는 신뢰할 수 있는 세션끼리 사용하세요. 모델 호출과 승인 절차는 각 하네스가 담당합니다. 사람은 관리자로 참여하며, 필요한 경우 일반 참여자에게 작업 조율을 맡길 수 있습니다.
+Consortium은 Codex, Antigravity, Claude Code에서 작업 중인 대화를 하나의 연합체에 참여시켜 세션끼리 DM을 주고받을 수 있게 하는 로컬 CLI입니다. 한 컴퓨터의 같은 사용자 계정에서 실행하는 신뢰할 수 있는 세션끼리 사용하세요. 모델 호출과 승인 절차는 각 하네스가 담당합니다. 사람은 관리자로 참여하며, 필요한 경우 일반 참여자에게 작업 조율을 맡길 수 있습니다.
+
+## 운영체제 지원 범위
+
+현재 Linux에서 실행을 검증했습니다. macOS와 Windows 네이티브 지원은 실험 단계입니다. Apple Silicon과 Windows x64(GNU)를 대상으로 Rust 코드와 테스트의 컴파일 검사를 통과했으며, 두 운영체제에서 하네스 연동을 직접 검증하는 작업이 남아 있습니다.
+
+| 운영체제 | [Codex 수신 방식](#codex) | 전달 데몬 실행 |
+| --- | --- | --- |
+| Linux | 공유 Unix 소켓 | 사용자 systemd 또는 수동 실행 |
+| macOS | Unix 소켓을 탐색하거나 경로를 직접 지정합니다. | 수동 실행 |
+| Windows | 인증된 루프백 WebSocket 주소를 직접 지정합니다. | 수동 실행 |
+
+Antigravity와 Claude Code의 훅은 Codex 데몬과 독립적으로 동작합니다. Windows에서 Antigravity는 `cmd.exe`로 훅을 실행합니다. Claude Code는 [명령과 인수를 분리하는 훅](https://code.claude.com/docs/en/hooks)을 지원해야 합니다. 각 하네스가 PATH에서 실행 파일을 찾을 수 있도록 설정하세요.
 
 ## 빠른 시작
 
 Git, Rust와 Cargo, C 컴파일러가 필요합니다. SQLite는 바이너리에 포함됩니다. Codex, Antigravity, Claude Code를 함께 쓰고 사용자 systemd를 사용할 수 있는 Linux 환경에서는 다음과 같이 설치합니다.
 
 ```sh
-git clone https://github.com/the-fabrica/consortium.git
+git clone https://github.com/the-fabri/consortium.git
 cd consortium
 cargo install --path . --locked --root "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
@@ -17,7 +29,9 @@ cstm setup --service
 cstm doctor
 ```
 
-`setup`은 공통 스킬, Codex MCP, Antigravity 훅, Claude Code 스킬과 훅을 현재 사용자에게 등록합니다. `--service`는 Codex 전달 데몬을 사용자 서비스로 등록하고 즉시 시작합니다. 로그인 세션이 없어도 사용자 서비스 관리자가 실행되는 환경에서는 로그아웃 후에도 동작할 수 있습니다. 하나의 하네스만 설정하려면 `cstm setup codex --service`, `cstm setup agy`, `cstm setup claude` 중 하나를 사용합니다. 서비스 없이 Codex를 쓸 때는 `cstm daemon start`로 직접 시작합니다.
+macOS에서는 위 설치 명령에서 `--service`를 생략합니다. Windows에서는 같은 저장소를 복제한 후 Rust와 C 빌드 도구를 사용할 수 있는 셸에서 `cargo install --path . --locked`로 설치하고 `cstm setup`을 실행합니다. 두 환경 모두 [Codex 연결](#codex)을 설정한 후 `cstm daemon start`를 실행하세요.
+
+`setup`은 공통 스킬, Codex MCP, Antigravity 훅, Claude Code 스킬과 훅을 현재 사용자에게 등록합니다. Linux 전용 옵션인 `--service`는 Codex 전달 데몬을 사용자 서비스로 등록하고 즉시 시작합니다. 로그인 세션이 없어도 사용자 서비스 관리자가 실행되는 환경에서는 로그아웃 후에도 동작할 수 있습니다. 하나의 하네스만 설정하려면 `cstm setup codex --service`, `cstm setup agy`, `cstm setup claude` 중 하나를 사용합니다. 서비스 없이 Codex를 쓸 때는 `cstm daemon start`로 직접 시작합니다.
 
 DM이 대기 중인 에이전트를 깨우면 모델 사용량이 발생할 수 있습니다. 메시지는 로컬 DB에 평문으로 저장되며 수신한 에이전트의 모델 제공업체로 전달될 수 있습니다.
 
@@ -49,8 +63,8 @@ cstm reply 2 'src/store.rs를 확인해 주세요.'
 
 - `cstm doctor`를 일반 터미널에서 실행하면 바이너리, 스킬, DB, 각 하네스 설정, systemd와 소켓 연결 상태를 확인할 수 있습니다. 샌드박스에서 소켓 접근이 차단되면 데몬이 실행 중이어도 해당 환경에서 연결할 수 없다고 표시합니다.
 - 공통 스킬은 `~/.agents/skills/consortium/SKILL.md`에 설치합니다. `cstm install`은 스킬만 복사하는 기존 명령입니다. 버전 관리와 제거가 필요하면 처음부터 `setup`으로 설치하세요.
-- 업데이트하려면 같은 경로에 `cargo install --path . --locked --root "$HOME/.local"`을 다시 실행하고 `cstm setup --service`를 실행합니다. 기존 서비스가 실행 중이면 진행 중인 전달이 끝난 뒤 `systemctl --user restart cstm.service`로 새 바이너리를 적용합니다. MCP도 다음 하네스 실행에서 새 버전을 사용합니다.
-- 제거하려면 설치했던 계정과 환경에서 **먼저** `cstm uninstall`을 실행합니다. 설치 기록과 일치하는 사용자 서비스, MCP, Hook, 스킬만 등록 해제합니다. 사용자가 수정한 항목은 그대로 두고 목록에 표시합니다. JSON 출력에서는 `preserved_modified`에 해당 목록이 담깁니다. 수동 데몬은 별도로 `cstm daemon stop`으로 종료합니다. 바이너리까지 제거하려면 `cargo uninstall --root "$HOME/.local" cstm`을 실행합니다. DB와 메시지는 남습니다.
+- Linux에서 사용자 서비스를 업데이트하려면 같은 경로에 `cargo install --path . --locked --root "$HOME/.local"`을 다시 실행하고 `cstm setup --service`를 실행합니다. 기존 서비스가 실행 중이면 진행 중인 전달이 끝난 뒤 `systemctl --user restart cstm.service`로 새 바이너리를 적용합니다. MCP도 다음 하네스 실행에서 새 버전을 사용합니다.
+- 제거하려면 설치했던 계정과 환경에서 **먼저** `cstm uninstall`을 실행합니다. 설치 기록과 일치하는 사용자 서비스, MCP, Hook, 스킬만 등록 해제합니다. 사용자가 수정한 항목은 그대로 두고 목록에 표시합니다. JSON 출력에서는 `preserved_modified`에 해당 목록이 담깁니다. 수동 데몬은 별도로 `cstm daemon stop`으로 종료합니다. 바이너리까지 제거하려면 Unix 설치 예시에서는 `cargo uninstall --root "$HOME/.local" cstm`을, Cargo 기본 경로에 설치했다면 `cargo uninstall cstm`을 실행합니다. DB와 메시지는 남습니다.
 - `setup`은 바이너리의 절대 경로를 사용합니다. 경로를 옮기려면 기존 위치에서 등록을 해제한 뒤 새 위치에서 설정하세요. 관리 기록은 상태 디렉터리의 `setup.json`에 저장합니다.
 
 새 명령마다 별도의 프로세스로 실행해도 세션 식별자가 같으면 기존 참여 관계가 유지됩니다. `--session 하네스:ID`, `CSTM_SESSION`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` 순서로 식별자를 선택합니다. 자동 식별을 사용하려면 하네스가 실행하는 셸에서 호출하세요.
@@ -95,7 +109,14 @@ MCP, ACP, Hook과 외부 어댑터의 통신 형식은 그대로 유지합니다
 
 `setup codex`는 Codex CLI로 표준 입출력 MCP 서버 `cstm mcp`를 등록합니다. MCP는 요청마다 Codex가 전달한 `_meta.threadId`로 세션을 결정합니다. ID가 없는 요청은 거절합니다. 가입, 조회, DM, 이벤트 설정을 지원하며, 다른 참여자 제거와 연합체 삭제는 관리용 CLI에서 수행합니다. MCP 도구 호출에는 하네스의 승인 정책이 적용됩니다.
 
-기본 연결에서는 Linux의 Codex 공유 데몬 PID와 Unix 소켓을 확인합니다. 별도 서버를 쓰거나 자동 탐색이 실패하면 데몬을 시작할 때 `CSTM_CODEX_SOCKET`에 소켓의 절대 경로를 지정하세요. 환경을 변경한 후에는 데몬을 재시작합니다.
+전달 데몬은 대상 대화가 열린 App Server에 연결해야 합니다. Linux와 macOS에서는 `$CODEX_HOME/app-server-control/app-server-control.sock`을 먼저 확인합니다. `CODEX_HOME`의 기본값은 `~/.codex`입니다. Linux에서는 이 소켓을 찾지 못하면 `/proc`에서 공유 데몬의 소켓을 찾습니다. `CSTM_CODEX_SOCKET`에 절대 경로를 지정하면 자동 탐색을 건너뜁니다.
+
+Windows에서는 실험 단계인 [WebSocket 연결](https://developers.openai.com/codex/app-server/#protocol)을 사용합니다. Unix에서도 선택할 수 있습니다. 신뢰할 수 있는 로컬 서버에만 연결하세요.
+
+1. 무작위로 생성한 긴 토큰을 본인만 읽을 수 있는 파일에 저장합니다. `PATH`를 해당 파일의 절대 경로로 바꾸고 `codex app-server --listen ws://127.0.0.1:4500 --ws-auth capability-token --ws-token-file PATH`로 실행합니다.
+2. Codex TUI 환경의 `CODEX_LOCAL_TOKEN`에 같은 토큰을 지정하고 `codex --remote ws://127.0.0.1:4500 --remote-auth-token-env CODEX_LOCAL_TOKEN`으로 연결합니다. 별도 서버에 열린 대화에는 전달할 수 없습니다.
+3. 전달 데몬과 `doctor`를 실행하는 환경에 `CSTM_CODEX_WS=ws://127.0.0.1:4500`과 `CSTM_CODEX_TOKEN_FILE`을 설정합니다. 후자에는 위 토큰 파일의 절대 경로를 지정합니다. `CSTM_CODEX_SOCKET`은 설정하지 마세요. 숫자로 표기한 루프백 주소만 허용합니다.
+4. 환경 변수를 변경하면 전달 데몬을 재시작합니다. 연결할 때마다 토큰을 전송하므로 다른 프로세스가 포트를 차지하지 않도록 App Server를 종료하기 전에 전달 데몬부터 중지하세요.
 
 데몬은 [App Server](https://developers.openai.com/codex/app-server/)에서 대상 thread를 조회합니다. 메시지는 `turn/start`에 빈 `input`과 `toolOutput`을 지정해 `consortium_inbox` 도구 결과로 전달합니다. 대기 중에는 새 턴이 시작되고 작업 중에는 기존 턴에 결과가 추가됩니다. 이 요청을 지원하지 않는 서버가 거절하면 메시지를 대기 상태로 두며 사용자 입력으로 재전송하지 않습니다. 로드되지 않은 세션은 강제로 재개하지 않습니다. 연결되지 않은 하네스에는 메시지가 대기합니다. 하네스가 접수한 뒤 모델이 실제 내용을 언제 반영할지는 달라질 수 있습니다.
 
@@ -158,7 +179,7 @@ Claude Code 2.1.336의 로컬 모의 응답 실험과 검증 범위는 [PoC 기�
 
 ## 저장과 전달
 
-로컬 CLI와 각 워커가 SQLite를 공유합니다. 상태 디렉터리는 `CSTM_HOME`, `$XDG_STATE_HOME/cstm`, `~/.local/state/cstm` 순으로 선택하며 권한은 0700이어야 합니다. 하네스의 셸과 워커에서 같은 경로에 쓰기 가능해야 합니다. 기본 경로가 샌드박스에 막히면 양쪽에 공통으로 허용된 전용 디렉터리를 사용하세요.
+로컬 CLI와 각 워커가 SQLite를 공유합니다. `CSTM_HOME`에 절대 경로를 지정하면 해당 디렉터리를 사용합니다. Linux와 macOS의 기본 위치는 `$XDG_STATE_HOME/cstm` 또는 `~/.local/state/cstm`이며 권한은 0700이어야 합니다. Windows는 `%LOCALAPPDATA%\cstm`을 기본으로 사용하며, 현재 사용자와 SYSTEM, 로컬 관리자만 접근 가능한지 ACL을 확인합니다. 하네스의 셸과 워커에서 같은 경로에 쓰기 가능해야 합니다. 기본 경로가 샌드박스에 막히면 양쪽에 공통으로 허용된 전용 디렉터리를 사용하세요.
 
 - `pending`은 서버에 저장된 전달 대기 상태입니다. 오프라인이거나 명시적으로 거부된 요청은 5초 후부터 다시 시도할 수 있습니다.
 - `sending`은 워커가 처리 중인 상태입니다. 같은 수신자의 다음 메시지는 앞선 요청이 끝날 때까지 대기합니다.

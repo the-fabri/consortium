@@ -14,10 +14,15 @@ fn contains_claude_hook(group: &Value) -> bool {
     let Some(commands) = group["hooks"].as_array() else {
         return false;
     };
-    commands
-        .iter()
-        .filter_map(|cmd| cmd["command"].as_str())
-        .any(|command| command.ends_with(" hook claude"))
+    commands.iter().any(|cmd| {
+        cmd["command"].as_str().is_some_and(|c| {
+            c.ends_with(" hook claude")
+                || (Path::new(c)
+                    .file_stem()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("cstm"))
+                    && cmd["args"] == json!(["hook", "claude"]))
+        })
+    })
 }
 
 fn configured(settings: &Value, groups: &Value) -> bool {

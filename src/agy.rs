@@ -92,7 +92,12 @@ pub fn hook(action: Hook) -> Result<Value> {
 // process could still hold the old inode.
 fn listener_lock(member: i64) -> Result<Option<File>> {
     let path = crate::home()?.join(format!("agy-{member}.lock"));
-    let file = File::options().create(true).append(true).open(path)?;
+    let file = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),

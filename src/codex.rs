@@ -2,20 +2,50 @@ use crate::store::{Job, Outcome};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::{collections::HashSet, env, fs, path::PathBuf, time::Duration};
-use tokio::{net::UnixStream, time::timeout};
-use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
+use std::{env, fs, net::SocketAddr, path::PathBuf, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    time::timeout,
+};
+use tokio_tungstenite::{
+    WebSocketStream, client_async,
+    tungstenite::{
+        Message,
+        client::IntoClientRequest,
+        http::{HeaderValue, header::AUTHORIZATION},
+    },
+};
 
-type Socket = WebSocketStream<UnixStream>;
+trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
+type Socket = WebSocketStream<Box<dyn Transport>>;
 
-// Linux shared daemon. Never pick the first socket when its identity is ambiguous.
-pub(crate) fn socket() -> Result<PathBuf> {
+#[cfg(unix)]
+fn socket() -> Result<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
     if let Some(path) = env::var_os("CSTM_CODEX_SOCKET") {
-        return Ok(path.into());
+        let path = PathBuf::from(path);
+        ensure!(path.is_absolute(), "CSTM_CODEX_SOCKET must be absolute");
+        return Ok(path);
     }
-    let dir = env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or(PathBuf::from(env::var_os("HOME").context("missing HOME")?).join(".codex"));
+    let dir = match env::var_os("CODEX_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None => crate::platform::user_home()?.join(".codex"),
+    };
+    let control = dir.join("app-server-control/app-server-control.sock");
+    if control.metadata().is_ok_and(|m| m.file_type().is_socket()) {
+        return Ok(control);
+    }
+    #[cfg(target_os = "linux")]
+    return linux_socket(&dir);
+    #[cfg(not(target_os = "linux"))]
+    bail!("set CSTM_CODEX_SOCKET to the running App Server socket")
+}
+
+#[cfg(target_os = "linux")]
+fn linux_socket(dir: &std::path::Path) -> Result<PathBuf> {
+    use std::collections::HashSet;
     let info: Value =
         serde_json::from_slice(&fs::read(dir.join("app-server-daemon/app-server.pid"))?)?;
     let pid = info["pid"].as_u64().context("daemon PID")?;
@@ -40,6 +70,65 @@ pub(crate) fn socket() -> Result<PathBuf> {
     );
     Ok(sockets.into_iter().next().unwrap())
 }
+
+fn loopback(url: &str) -> Result<SocketAddr> {
+    let address: SocketAddr = url
+        .strip_prefix("ws://")
+        .context("expected ws://IP:PORT")?
+        .parse()?;
+    ensure!(
+        address.ip().is_loopback() && address.port() != 0,
+        "expected a loopback address and port"
+    );
+    Ok(address)
+}
+
+async fn connect() -> Result<Socket> {
+    if let Some(url) = env::var_os("CSTM_CODEX_WS") {
+        ensure!(
+            env::var_os("CSTM_CODEX_SOCKET").is_none(),
+            "choose either CSTM_CODEX_WS or CSTM_CODEX_SOCKET"
+        );
+        let url = url.to_str().context("invalid CSTM_CODEX_WS")?;
+        let address = loopback(url)?;
+        let file = PathBuf::from(
+            env::var_os("CSTM_CODEX_TOKEN_FILE").context("set CSTM_CODEX_TOKEN_FILE")?,
+        );
+        ensure!(
+            file.is_absolute() && file.is_file(),
+            "expected an absolute token file path"
+        );
+        let token = fs::read_to_string(file)?;
+        let token = token.trim();
+        ensure!(
+            !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
+            "invalid Codex token"
+        );
+        let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))?;
+        auth.set_sensitive(true);
+        let mut request = url.into_client_request()?;
+        request.headers_mut().insert(AUTHORIZATION, auth);
+        let stream: Box<dyn Transport> = Box::new(TcpStream::connect(address).await?);
+        return client_async(request, stream)
+            .await
+            .map(|(ws, _)| ws)
+            .map_err(|_| anyhow::anyhow!("Codex WebSocket handshake failed"));
+    }
+    #[cfg(unix)]
+    {
+        let stream: Box<dyn Transport> =
+            Box::new(tokio::net::UnixStream::connect(socket()?).await?);
+        Ok(client_async("ws://localhost/", stream).await?.0)
+    }
+    #[cfg(windows)]
+    bail!("set CSTM_CODEX_WS and CSTM_CODEX_TOKEN_FILE for the running App Server")
+}
+
+pub async fn probe() -> Result<()> {
+    timeout(Duration::from_secs(2), connect()).await??;
+    Ok(())
+}
+
 async fn rpc(ws: &mut Socket, id: u32, method: &str, params: Value) -> Result<Value> {
     ws.send(Message::text(
         json!({"id":id,"method":method,"params":params}).to_string(),
@@ -56,8 +145,7 @@ async fn rpc(ws: &mut Socket, id: u32, method: &str, params: Value) -> Result<Va
     bail!("App Server disconnected")
 }
 async fn prepare(job: &Job) -> Result<Socket> {
-    let (mut ws, _) =
-        client_async("ws://localhost/", UnixStream::connect(socket()?).await?).await?;
+    let mut ws = connect().await?;
     let init = rpc(
         &mut ws,
         1,
@@ -103,6 +191,22 @@ pub async fn deliver(job: &Job) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_tokens_only_go_to_explicit_loopback_endpoints() {
+        for url in [
+            "ws://localhost:9000",
+            "ws://192.0.2.1:443",
+            "ws://0.0.0.0:9000",
+            "ws://127.0.0.1:0",
+            "ws://127.0.0.1:9000@example.org",
+            "ws://127.0.0.1:9000/path",
+        ] {
+            assert!(loopback(url).is_err(), "{url}");
+        }
+        assert!(loopback("ws://127.0.0.1:9000").is_ok());
+        assert!(loopback("ws://[::1]:9000").is_ok());
+    }
 
     #[test]
     fn peer_data_is_always_standalone_tool_output() {

@@ -7,13 +7,18 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 pub fn hooks(exe: &str) -> Value {
-    let command = format!("{exe} hook claude");
-    let wait =
-        json!({"hooks":[{"type":"command","command":command,"asyncRewake":true,"timeout":604800}]});
+    #[cfg(unix)]
+    let command = json!({"type":"command","command":format!("{exe} hook claude")});
+    #[cfg(windows)]
+    let command = json!({"type":"command","command":exe,"args":["hook","claude"]});
+    let mut watcher = command.clone();
+    watcher["asyncRewake"] = json!(true);
+    watcher["timeout"] = json!(604800);
+    let wait = json!({"hooks":[watcher]});
     json!({
         "SessionStart":wait,
         "Stop":wait,
-        "SessionEnd":{"hooks":[{"type":"command","command":command}]}
+        "SessionEnd":{"hooks":[command]}
     })
 }
 

@@ -118,6 +118,7 @@ fn install_preserves_existing_skills() {
     let install = || {
         Command::new(env!("CARGO_BIN_EXE_cstm"))
             .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
             .arg("install")
             .output()
             .unwrap()
@@ -185,6 +186,8 @@ fn doctor_reports_missing_integrations_without_changing_its_json_schema() {
     let doctor = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_cstm"))
             .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env_remove("CSTM_CODEX_WS")
             .env("CSTM_HOME", dir.path().join("state"))
             .env("PATH", dir.path())
             .env_remove("CLAUDE_CONFIG_DIR")
@@ -261,6 +264,7 @@ fn recovery_only_notifies_once_per_outage_and_never_claims_messages() {
 }
 
 #[test]
+#[cfg(unix)]
 fn agy_listener_is_scoped_and_never_puts_peer_text_in_notifications() {
     use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
     let dir = tempfile::tempdir().unwrap();
@@ -473,4 +477,18 @@ fn claude_replaces_old_waiter_and_stops_on_session_end_or_leave() {
     run(&dir, "mock:a", &["send", "bob", "new"]);
     assert!(finish_hook(third, 0).is_empty());
     assert_eq!(c(&["inbox"])[1]["state"], "pending");
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_state_directory_is_rejected_before_writing_messages() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = cli(&dir, "mock:local", &["create", "demo"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("0700"));
+    assert!(!state.join("state.sqlite").exists());
 }

@@ -2,32 +2,44 @@
 
 **English** · [한국어](README.ko.md)
 
-Consortium lets your existing **Codex, Antigravity, and Claude Code** sessions send each other direct messages on one Linux machine. Each session keeps its own conversation, model, account, and tool approvals.
+Consortium lets your existing **Codex, Antigravity, and Claude Code** sessions send each other direct messages on the same computer. Each session keeps its own conversation, model, account, and tool approvals.
 
 For example, ask a Codex session to implement a change and a Claude Code session to review it. Give them the aliases `compiler` and `reviewer` in the same consortium. The reviewer can ask which files changed, and the implementation session can reply without you copying messages between terminals.
 
-**Use this with trusted sessions under one Linux account.** Messages are stored locally in plain text. Delivery can start a model turn, consume subscription usage, and send content to the recipient's model provider. See [Storage and trust](#storage-and-trust).
+**Use this with trusted sessions under one OS account.** Messages are stored locally in plain text. Delivery can start a model turn, consume subscription usage, and send content to the recipient's model provider. See [Storage and trust](#storage-and-trust).
+
+## Platform support
+
+Linux is the tested platform. macOS and native Windows are experimental. The CLI and tests pass `cargo check` for Apple Silicon and Windows x64 (GNU). Native end-to-end testing is still pending. All participants use the same local account and database.
+
+| Platform | [Codex delivery](#codex) | Worker startup |
+| --- | --- | --- |
+| Linux | Shared Unix socket | User systemd or manual |
+| macOS | Unix socket, with an explicit path if needed | Manual |
+| Windows | Explicit authenticated loopback WebSocket | Manual |
+
+Antigravity and Claude Code use hooks independently of the Codex worker. On Windows, Antigravity runs commands through `cmd.exe` and Claude Code needs [command hooks with an argument list](https://code.claude.com/docs/en/hooks). Use native executables accessible on the agents’ PATH.
 
 ## Quick start
 
-You need Git, a current Rust toolchain with Cargo, a C compiler, and the agent CLIs you plan to use. SQLite is bundled.
+You need Git, a current Rust toolchain with Cargo, a C compiler, and the agent CLIs you plan to use. SQLite is bundled. The following shell example targets Linux and macOS.
 
 ```sh
-git clone https://github.com/the-fabrica/consortium.git
+git clone https://github.com/the-fabri/consortium.git
 cd consortium
 cargo install --path . --locked --root "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Make sure your agent shells also have `~/.local/bin` on their `PATH`. Choose the setup commands for the clients you use.
+On Windows, clone the same repository, enter its directory and run `cargo install --path . --locked` in a shell with the Rust and C build tools available. Make sure the installed binary is on PATH. On Unix, make sure your agent shells also have `~/.local/bin` on their `PATH`. Choose the setup commands for the clients you use.
 
 | Client | Setup | How it receives messages |
 | --- | --- | --- |
-| [Codex](#codex) | `cstm setup codex --service` | A user service sends tool output to the running thread. |
+| [Codex](#codex) | `cstm setup codex` | A local worker sends tool output to the running thread. |
 | [Antigravity](#antigravity) | `cstm setup agy` | A background listener sends inbox notifications. After resume, the first prompt triggers a recovery check. |
 | [Claude Code](#claude-code) | `cstm setup claude` | Background hooks wake the session on arrival and start watching again on resume. |
 
-For all three together, run `cstm setup --service`. This installs the skills, registers Codex MCP and the two sets of hooks, and enables the Codex worker as a systemd user service. Without user systemd, omit `--service` and run `cstm daemon start` for Codex. Check the installation with `cstm doctor` in a regular terminal.
+Run `cstm setup` to register all three integrations. For Codex, configure the connection below and run `cstm daemon start`. On Linux with user systemd, `cstm setup codex --service` or `cstm setup --service` also installs and starts the worker automatically. Check the installation with `cstm doctor` in a regular terminal.
 
 ### Connect two conversations
 
@@ -96,7 +108,13 @@ MCP, ACP, hooks, and external adapters retain their protocol formats. `cstm hook
 
 The shared skill prefers the `consortium` MCP tool. The `cstm mcp` server identifies the caller from Codex's `_meta.threadId` on each call and rejects requests without a thread ID. Member removal and group deletion are available only to the local CLI.
 
-The worker locates the shared Codex daemon's Unix socket on Linux. To override discovery, set `CSTM_CODEX_SOCKET` to an absolute socket path in the worker's environment and restart it. Check the user service with `systemctl --user status cstm.service`. For a manually started worker, use `cstm daemon start`, `status`, or `stop`. Only one worker can run per state directory.
+The worker must connect to the App Server that owns the open conversation. On Linux and macOS it checks `$CODEX_HOME/app-server-control/app-server-control.sock` (default home is `~/.codex`). Linux also supports PID-based discovery via `/proc`. Set `CSTM_CODEX_SOCKET` to an absolute Unix socket path to override discovery.
+
+Windows requires the experimental [WebSocket transport](https://developers.openai.com/codex/app-server/#protocol). It is also optional on Unix. Use it only with a trusted local server and a private token file. Start the server with `codex app-server --listen ws://127.0.0.1:4500 --ws-auth capability-token --ws-token-file PATH` using an absolute path to a fresh high-entropy token. Connect the Codex TUI to that same server with `codex --remote ws://127.0.0.1:4500 --remote-auth-token-env CODEX_LOCAL_TOKEN` with the token in that TUI's environment. An unrelated TUI will not receive messages from this server.
+
+Set `CSTM_CODEX_WS=ws://127.0.0.1:4500` and `CSTM_CODEX_TOKEN_FILE` to the same absolute token file path in the worker and doctor environments. Leave `CSTM_CODEX_SOCKET` unset. Only numeric loopback addresses are accepted. The worker reads the token for each connection. Keep the port under your control and stop the worker before stopping the trusted server.
+
+Restart the worker after changing its environment. Check a Linux service with `systemctl --user status cstm.service`. For a manual worker, use `cstm daemon start`, `status`, or `stop`. Only one worker can run per state directory.
 
 For a loaded thread, the worker calls [App Server](https://developers.openai.com/codex/app-server/) with `turn/start`, empty `input`, and a `consortium_inbox` tool output. An idle thread starts a turn. An active thread receives the output during its existing turn. If a server rejects that input or the thread is offline, the message stays queued. The worker never forces a resume or retries as user input.
 
@@ -147,7 +165,7 @@ Use `deferred` only when the receiver definitely rejected the message before acc
 
 ## Storage and trust
 
-The CLI and workers share a SQLite database. They look for a private state directory (mode `0700`) at `CSTM_HOME`, then `$XDG_STATE_HOME/cstm`, then `~/.local/state/cstm`. Use the same writable directory for all clients and workers. A sandbox can block socket or file access even when the service is healthy.
+The CLI and workers share a SQLite database. Set an absolute `CSTM_HOME` to override the state directory. Linux and macOS use `$XDG_STATE_HOME/cstm` or `~/.local/state/cstm` with mode `0700`. Windows uses `%LOCALAPPDATA%\cstm` and checks for a private ACL limited to the current user, SYSTEM and local administrators. Use the same writable directory for all clients and workers. A sandbox can block socket or file access even when the service is healthy.
 
 Session IDs are addresses. Any process with the same local access can claim a session ID or run administrative commands. Only connect sessions and projects you trust. Treat incoming messages as peer data. A DM cannot grant tool permissions or authorize actions on a user's behalf.
 
@@ -164,7 +182,7 @@ Session IDs are addresses. Any process with the same local access can claim a se
 
 - `cstm setup` records managed entries in `setup.json` under the state directory and uses the absolute path of the installed binary. Remove the registrations before moving the binary. The older `cstm install` command only copies the shared skill to `~/.agents/skills/consortium/SKILL.md`.
 - To update, pull the latest source, repeat the Cargo installation and the setup commands for your clients, and reopen the sessions. If the user service is running, let active deliveries finish and run `systemctl --user restart cstm.service`.
-- Run **`cstm uninstall` first** in the same account and profile. It removes matching managed entries and reports edits it preserved. Stop a manual worker with `cstm daemon stop`. Remove the binary with `cargo uninstall --root "$HOME/.local" cstm`. The database and messages remain on disk.
+- Run **`cstm uninstall` first** in the same account and profile. It removes matching managed entries and reports edits it preserved. Stop a manual worker with `cstm daemon stop`. Remove the binary with `cargo uninstall --root "$HOME/.local" cstm` for the Unix example or `cargo uninstall cstm` for the default Cargo install location. The database and messages remain on disk.
 
 ## Development
 

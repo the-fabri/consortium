@@ -2,26 +2,18 @@ mod adapter;
 mod agy;
 mod claude;
 mod codex;
+mod daemon;
 mod mcp;
 mod output;
+mod platform;
 mod setup;
 mod store;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use platform::{home, state_path};
 use serde_json::{Value, json};
-use std::{
-    env, fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
-    path::PathBuf,
-    process::Stdio,
-    time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
-    time::sleep,
-};
+use std::{env, fs, path::PathBuf};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -106,7 +98,7 @@ enum Command {
     /// Install skill and integrations for the specified harness or all
     Setup {
         harness: Option<Harness>,
-        /// Enable and start the user systemd service
+        /// Enable and start the Linux systemd user service
         #[arg(long)]
         service: bool,
     },
@@ -164,38 +156,9 @@ enum Hook {
     Stop,
 }
 
-fn state_path() -> Result<PathBuf> {
-    let path = if let Some(dir) = env::var_os("CSTM_HOME") {
-        PathBuf::from(dir)
-    } else {
-        let base = env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or(
-            PathBuf::from(env::var_os("HOME").context("missing HOME")?).join(".local/state"),
-        );
-        base.join("cstm")
-    };
-    ensure!(path.is_absolute(), "CSTM_HOME must be absolute");
-    Ok(path)
-}
-
-fn home() -> Result<PathBuf> {
-    let path = state_path()?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&path)?;
-    let meta = path.symlink_metadata()?;
-    ensure!(
-        meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
-        "Use a private directory (0700) for {}",
-        path.display()
-    );
-    Ok(path)
-}
-
 fn install() -> Result<Value> {
     use std::io::Write;
-    let dir = PathBuf::from(env::var_os("HOME").context("missing HOME")?)
-        .join(".agents/skills/consortium");
+    let dir = platform::user_home()?.join(".agents/skills/consortium");
     fs::create_dir_all(&dir)?;
     let path = dir.join("SKILL.md");
     let skill = include_str!("../skills/consortium/SKILL.md");
@@ -205,100 +168,6 @@ fn install() -> Result<Value> {
             .write_all(skill.as_bytes())?;
     }
     Ok(json!({"skill":path}))
-}
-
-async fn daemon(action: Service) -> Result<Value> {
-    let dir = home()?;
-    let path = dir.join("control.sock");
-    let running = match UnixStream::connect(&path).await {
-        Ok(s) => Some(s),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            None
-        }
-        Err(e) => return Err(e).context("cannot inspect daemon from this environment"),
-    };
-    match action {
-        Service::Status => Ok(json!({"running":running.is_some()})),
-        Service::Stop => {
-            let mut s = running.context("daemon is not running")?;
-            s.write_all(b"q").await?;
-            s.read_to_end(&mut vec![]).await?;
-            Ok(json!({"running":false}))
-        }
-        Service::Start => {
-            if running.is_none() {
-                use std::os::unix::process::CommandExt;
-                let mut child = std::process::Command::new(env::current_exe()?)
-                    .args(["daemon", "run"])
-                    .process_group(0)
-                    .current_dir(&dir)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(
-                        fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(dir.join("daemon.log"))?,
-                    )
-                    .spawn()?;
-                for _ in 0..60 {
-                    if UnixStream::connect(&path).await.is_ok() {
-                        return Ok(json!({"running":true}));
-                    }
-                    ensure!(child.try_wait()?.is_none(), "daemon failed, see daemon.log");
-                    sleep(Duration::from_millis(50)).await;
-                }
-                bail!("daemon startup timed out");
-            }
-            Ok(json!({"running":true}))
-        }
-        Service::Run => {
-            let lock = fs::File::create(dir.join("daemon.lock"))?;
-            lock.try_lock().context("daemon already running")?;
-            if path.exists() {
-                fs::remove_file(&path)?;
-            }
-            let mut db = store::open()?;
-            let listener = UnixListener::bind(&path)?;
-            let mut timer = tokio::time::interval(Duration::from_millis(500));
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-            let mut jobs = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    _=term.recv()=>break,
-                    _=tokio::signal::ctrl_c()=>break,
-                    conn=listener.accept()=>{
-                        let(mut s,_)=conn?;
-                        if matches!(tokio::time::timeout(Duration::from_secs(1),s.read_u8()).await,Ok(Ok(b'q'))){
-                            drop(listener);fs::remove_file(&path)?;break;
-                        }
-                    }
-                    _=timer.tick(), if jobs.len()<8=>{
-                        if let Some(job)=store::claim(&mut db,"codex",None)?{
-                            jobs.spawn(async move{
-                                let status=codex::deliver(&job).await;
-                                (job.id,status)
-                            });
-                        }
-                    }
-                    Some(done)=jobs.join_next()=>{
-                        let (id,status)=done?;
-                        store::finish(&db,id,status)?;
-                    }
-                }
-            }
-            if path.exists() {
-                fs::remove_file(path)?;
-            }
-            Ok(json!({"running":false}))
-        }
-    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -352,7 +221,7 @@ async fn main() -> std::process::ExitCode {
 async fn run(cli: Cli) -> Result<()> {
     use std::io::Write;
     let result = match cli.command.clone() {
-        Command::Daemon { action } => daemon(action).await?,
+        Command::Daemon { action } => daemon::manage(action).await?,
         Command::Install => install()?,
         Command::Mcp => return mcp::serve(),
         Command::Setup { harness, service } => setup::apply(harness, service)?,

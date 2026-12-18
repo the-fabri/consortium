@@ -1,0 +1,81 @@
+use anyhow::{Result, bail};
+use std::{
+    env, fs, io,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    signal::unix::{SignalKind, signal},
+    time::timeout,
+};
+
+pub(super) fn default_state() -> Result<PathBuf> {
+    Ok(match env::var_os("XDG_STATE_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None => super::user_home()?.join(".local/state"),
+    }
+    .join("cstm"))
+}
+
+pub fn private(dir: &Path) -> Result<bool> {
+    let meta = dir.symlink_metadata()?;
+    Ok(meta.is_dir() && meta.permissions().mode() & 0o077 == 0)
+}
+
+pub fn detach(cmd: &mut Command) {
+    cmd.process_group(0);
+}
+
+pub async fn running(dir: &Path) -> Result<bool> {
+    match UnixStream::connect(dir.join("control.sock")).await {
+        Ok(_) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub async fn stop(dir: &Path) -> Result<()> {
+    let mut stream = UnixStream::connect(dir.join("control.sock")).await?;
+    stream.write_all(b"q").await?;
+    stream.read_to_end(&mut vec![]).await?;
+    Ok(())
+}
+
+pub async fn shutdown(dir: &Path) -> Result<()> {
+    let path = dir.join("control.sock");
+    if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    let listener = UnixListener::bind(&path)?;
+    let mut term = signal(SignalKind::terminate())?;
+    // Keep the stop connection open until the socket is gone.
+    let _client = loop {
+        tokio::select! {
+            _ = term.recv() => break None,
+            _ = tokio::signal::ctrl_c() => break None,
+            conn = listener.accept() => {
+                let (mut stream, _) = conn?;
+                if matches!(timeout(Duration::from_secs(1), stream.read_u8()).await, Ok(Ok(b'q'))) {
+                    break Some(stream);
+                }
+            }
+        }
+    };
+    drop(listener);
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => bail!(e),
+    }
+}

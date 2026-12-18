@@ -124,6 +124,7 @@ fn doctor(v: &Value, s: &Style) -> String {
     r.section("Local", &Value::Null);
     r.connection("Daemon", &v["daemon_reachable"], &v["daemon_error"]);
     let unit = &v["systemd"];
+    #[cfg(target_os = "linux")]
     if unit["active"].is_null() && unit["enabled"].is_null() {
         r.lines.push(format!(
             "    {}  {:<15} {}",
@@ -209,7 +210,7 @@ fn doctor(v: &Value, s: &Style) -> String {
     if r.warnings > 0 {
         let before = lines.len();
         if v["daemon_reachable"] != true {
-            let hint = if unit["active"] == "active" || unit["active"].is_null() {
+            let hint = if unit["active"] == "active" {
                 "Check socket access in a regular terminal."
             } else if unit["enabled"] == "enabled" {
                 "Inspect the service with systemctl --user status cstm.service."
@@ -219,7 +220,12 @@ fn doctor(v: &Value, s: &Style) -> String {
             lines.push(format!("  {hint}"));
         }
         if codex["socket_reachable"] != true {
-            lines.push("  Check the Codex App Server and CSTM_CODEX_SOCKET.".into());
+            let tip = if cfg!(windows) || env::var_os("CSTM_CODEX_WS").is_some() {
+                "  Check the App Server, CSTM_CODEX_WS and CSTM_CODEX_TOKEN_FILE."
+            } else {
+                "  Check the Codex App Server and CSTM_CODEX_SOCKET."
+            };
+            lines.push(tip.into());
         }
         if v["skill"] != true
             || codex["mcp"] != true
