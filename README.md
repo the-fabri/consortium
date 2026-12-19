@@ -24,43 +24,47 @@ Antigravity and Claude Code use hooks independently of the Codex worker. On Wind
 
 ### Install the CLI
 
-**Before the first release**, install from Git with Cargo and a C compiler. SQLite is bundled.
+Choose one method to install [v0.1.0 Early Access](https://github.com/the-fabri/consortium/releases/tag/v0.1.0). Installing the binary leaves your agent settings unchanged.
+
+**[Homebrew](https://github.com/the-fabri/homebrew-tap) · macOS and Linux**
 
 ```sh
-cargo install --locked --git https://github.com/the-fabri/consortium.git cstm
-cstm --version
+brew install the-fabri/tap/cstm
 ```
 
-Keep the installation directory on your PATH in both the terminal and your agent shells. Cargo normally installs to `~/.cargo/bin` on Unix and `%USERPROFILE%\.cargo\bin` on Windows.
+**[cargo-binstall](https://github.com/cargo-bins/cargo-binstall) · macOS, Linux and Windows**
+
+```sh
+cargo binstall --git https://github.com/the-fabri/consortium.git --strategies crate-meta-data cstm
+```
 
 <details>
-<summary>Prebuilt options once the first release and Homebrew tap are published</summary>
+<summary>Download a prebuilt binary</summary>
 
-Choose one method. Installing the binary leaves your agent settings unchanged.
+| Platform | Archive |
+| --- | --- |
+| macOS, Apple Silicon | [`cstm-aarch64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-aarch64-apple-darwin.tar.gz) |
+| macOS, Intel | [`cstm-x86_64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-x86_64-apple-darwin.tar.gz) |
+| Linux, ARM64 (glibc 2.34+) | [`cstm-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-aarch64-unknown-linux-gnu.tar.gz) |
+| Linux, x64 (glibc 2.34+) | [`cstm-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-x86_64-unknown-linux-gnu.tar.gz) |
+| Windows, x64 | [`cstm-x86_64-pc-windows-msvc.zip`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-x86_64-pc-windows-msvc.zip) |
 
-- **Homebrew** on macOS or Linux (Apple Silicon/ARM64 and x64)
-
-  ```sh
-  brew install the-fabri/tap/cstm
-  ```
-
-- **[cargo-binstall](https://github.com/cargo-bins/cargo-binstall)** on macOS, Linux or Windows. Read the package metadata from this repository and only use its prebuilt binaries.
-
-  ```sh
-  cargo binstall --git https://github.com/the-fabri/consortium.git --strategies crate-meta-data cstm
-  ```
-
-- **[Direct download](https://github.com/the-fabri/consortium/releases)**. Match your platform below, compare the archive's SHA-256 digest with `SHA256SUMS`, then extract `cstm` or `cstm.exe` to a permanent directory on PATH. You can use `shasum -a 256`, `sha256sum` or PowerShell's `Get-FileHash`.
-
-  | Platform | Archive |
-  | --- | --- |
-  | macOS, Apple Silicon | `cstm-aarch64-apple-darwin.tar.gz` |
-  | macOS, Intel | `cstm-x86_64-apple-darwin.tar.gz` |
-  | Linux, ARM64 (glibc) | `cstm-aarch64-unknown-linux-gnu.tar.gz` |
-  | Linux, x64 (glibc) | `cstm-x86_64-unknown-linux-gnu.tar.gz` |
-  | Windows, x64 | `cstm-x86_64-pc-windows-msvc.zip` |
+Compare the archive's SHA-256 digest with [`SHA256SUMS`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/SHA256SUMS) using `shasum -a 256`, `sha256sum` or PowerShell's `Get-FileHash`. Extract `cstm` or `cstm.exe` to a permanent directory on PATH.
 
 </details>
+
+<details>
+<summary>Build v0.1.0 from source</summary>
+
+You need Cargo and a C compiler. SQLite is bundled.
+
+```sh
+cargo install --locked --git https://github.com/the-fabri/consortium.git --tag v0.1.0 cstm
+```
+
+</details>
+
+Run `cstm --version` in your terminal and agent shells. If the command isn't found, add the installation directory to PATH. Cargo normally installs to `~/.cargo/bin` on Unix and `%USERPROFILE%\.cargo\bin` on Windows.
 
 ### Connect your clients
 
@@ -212,7 +216,7 @@ Session IDs are addresses. Any process with the same local access can claim a se
 ## Updates and removal
 
 - `cstm setup` records managed entries in `setup.json` under the state directory and uses the absolute path of the installed binary. Remove the registrations before moving the binary. The older `cstm install` command only copies the shared skill to `~/.agents/skills/consortium/SKILL.md`.
-- To update, let active deliveries finish and stop any manual worker with `cstm daemon stop`. Use `brew upgrade cstm`, repeat the Cargo command, or replace the downloaded binary in place. Repeat the setup commands for your clients, restart the worker and reopen the sessions. For an active Linux user service, run `systemctl --user restart cstm.service`.
+- To update, let active deliveries finish and stop any manual worker with `cstm daemon stop`. Run `brew upgrade cstm`, repeat the cargo-binstall command, or replace the downloaded binary in place. For a source build, change `--tag` to the new version. Repeat the setup commands for your clients, restart the worker and reopen the sessions. For an active Linux user service, run `systemctl --user restart cstm.service`.
 - Before switching installation methods or removing the CLI, run **`cstm uninstall`** in the same account and profile. It removes matching managed entries and reports edits it preserved. Stop any manual worker. Use `brew uninstall cstm`, `cargo uninstall cstm` or delete the downloaded file. For an earlier Cargo install under `~/.local`, use `cargo uninstall --root "$HOME/.local" cstm`. The database and messages remain on disk.
 
 ## Development
