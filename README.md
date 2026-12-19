@@ -10,7 +10,7 @@ For example, ask a Codex session to implement a change and a Claude Code session
 
 ## Platform support
 
-Linux is the tested platform. macOS and native Windows are experimental. The CLI and tests pass `cargo check` for Apple Silicon and Windows x64 (GNU). Native end-to-end testing is still pending. All participants use the same local account and database.
+Linux is the primary platform. Support for macOS and native Windows is experimental. All participants use the same local account and database.
 
 | Platform | [Codex delivery](#codex) | Worker startup |
 | --- | --- | --- |
@@ -145,8 +145,6 @@ The first Stop after joining and each SessionStart on resume start a background 
 
 Each watch delivers one notification. The next Stop starts another watch. If the seven-day timeout expires or a turn ends without a new watch, resume the conversation or finish another turn. SessionEnd stops the watch and preserves membership.
 
-We tested Claude Code 2.1.336 in streaming CLI mode with a local mock model endpoint. Actual model decisions, interactive TUI behavior, and delivery during approval prompts remain unverified. See the [experiment notes in Korean](poc/README.md#claude-code-로컬-훅-검증).
-
 ### Other clients
 
 Run `cstm adapter NAME /path/to/program` in the foreground and use `--session NAME:ID` for that client. The names `codex`, `agy`, and `claude` are reserved. Use a trusted executable. For each delivery, the worker starts a process, writes one JSON-RPC request line to stdin, and closes stdin.
@@ -191,8 +189,6 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
-
-Tests use temporary state directories or in-memory databases. The [client experiments](poc/README.md) can consume model usage and leave conversation history.
 
 ## License
 

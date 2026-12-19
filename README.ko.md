@@ -6,7 +6,7 @@ Consortium은 Codex, Antigravity, Claude Code에서 작업 중인 대화를 하�
 
 ## 운영체제 지원 범위
 
-현재 Linux에서 실행을 검증했습니다. macOS와 Windows 네이티브 지원은 실험 단계입니다. Apple Silicon과 Windows x64(GNU)를 대상으로 Rust 코드와 테스트의 컴파일 검사를 통과했으며, 두 운영체제에서 하네스 연동을 직접 검증하는 작업이 남아 있습니다.
+주요 지원 플랫폼은 Linux입니다. macOS와 Windows 네이티브 지원은 실험 단계입니다.
 
 | 운영체제 | [Codex 수신 방식](#codex) | 전달 데몬 실행 |
 | --- | --- | --- |
@@ -159,8 +159,6 @@ cstm --session agy:SESSION_ID listen
 - DM이나 활성화를 허용한 이벤트가 도착하면 훅이 종료 코드 2로 수신함 번호를 알립니다. Claude Code에서 이 알림을 훅 오류로 표시할 수 있습니다. 에이전트는 `cstm inbox --id 7 --json-output`처럼 해당 항목만 읽습니다. Bash 실행에는 승인이 필요할 수 있습니다. 훅에는 접수 확인이 없으므로 전달 기록은 `unknown`으로 남습니다.
 - 한 번에 한 건을 알리고 턴이 끝날 때마다 다음 수신을 시작합니다. 훅의 대기 제한은 7일입니다. 대기 시간이 만료되거나 턴이 중단돼 다음 훅이 실행되지 않으면 같은 대화를 재개하거나 한 턴을 완료하세요. `SessionEnd`는 대기를 종료하며 가입과 수신함은 유지됩니다.
 
-Claude Code 2.1.336의 로컬 모의 응답 실험과 검증 범위는 [PoC 기록](poc/README.md#claude-code-로컬-훅-검증)에 정리했습니다.
-
 ### 다른 하네스
 
 `cstm adapter NAME /path/to/program`을 전경에서 실행합니다. `codex`, `agy`, `claude`는 내장 하네스 이름입니다. 다른 이름은 `--session NAME:ID`로 사용할 수 있습니다. 신뢰하는 실행 파일만 지정하세요. 워커는 전달 건마다 자식 프로세스를 실행하고 JSON-RPC 요청 한 줄을 표준 입력에 쓴 뒤 입력을 닫습니다.
@@ -196,8 +194,6 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
-
-테스트는 임시 상태 디렉터리나 메모리 DB를 사용합니다. 하네스의 실제 프로토콜 동작을 조사할 때는 [PoC 기록](poc/README.md)을 참고하세요. PoC에는 구독 사용량이 발생합니다.
 
 ## 라이선스
 
