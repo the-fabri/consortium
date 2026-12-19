@@ -22,16 +22,49 @@ Antigravity and Claude Code use hooks independently of the Codex worker. On Wind
 
 ## Quick start
 
-You need Git, a current Rust toolchain with Cargo, a C compiler, and the agent CLIs you plan to use. SQLite is bundled. The following shell example targets Linux and macOS.
+### Install the CLI
+
+**Before the first release**, install from Git with Cargo and a C compiler. SQLite is bundled.
 
 ```sh
-git clone https://github.com/the-fabri/consortium.git
-cd consortium
-cargo install --path . --locked --root "$HOME/.local"
-export PATH="$HOME/.local/bin:$PATH"
+cargo install --locked --git https://github.com/the-fabri/consortium.git cstm
+cstm --version
 ```
 
-On Windows, clone the same repository, enter its directory and run `cargo install --path . --locked` in a shell with the Rust and C build tools available. Make sure the installed binary is on PATH. On Unix, make sure your agent shells also have `~/.local/bin` on their `PATH`. Choose the setup commands for the clients you use.
+Keep the installation directory on your PATH in both the terminal and your agent shells. Cargo normally installs to `~/.cargo/bin` on Unix and `%USERPROFILE%\.cargo\bin` on Windows.
+
+<details>
+<summary>Prebuilt options once the first release and Homebrew tap are published</summary>
+
+Choose one method. Installing the binary leaves your agent settings unchanged.
+
+- **Homebrew** on macOS or Linux (Apple Silicon/ARM64 and x64)
+
+  ```sh
+  brew install the-fabri/tap/cstm
+  ```
+
+- **[cargo-binstall](https://github.com/cargo-bins/cargo-binstall)** on macOS, Linux or Windows. Read the package metadata from this repository and only use its prebuilt binaries.
+
+  ```sh
+  cargo binstall --git https://github.com/the-fabri/consortium.git --strategies crate-meta-data cstm
+  ```
+
+- **[Direct download](https://github.com/the-fabri/consortium/releases)**. Match your platform below, compare the archive's SHA-256 digest with `SHA256SUMS`, then extract `cstm` or `cstm.exe` to a permanent directory on PATH. You can use `shasum -a 256`, `sha256sum` or PowerShell's `Get-FileHash`.
+
+  | Platform | Archive |
+  | --- | --- |
+  | macOS, Apple Silicon | `cstm-aarch64-apple-darwin.tar.gz` |
+  | macOS, Intel | `cstm-x86_64-apple-darwin.tar.gz` |
+  | Linux, ARM64 (glibc) | `cstm-aarch64-unknown-linux-gnu.tar.gz` |
+  | Linux, x64 (glibc) | `cstm-x86_64-unknown-linux-gnu.tar.gz` |
+  | Windows, x64 | `cstm-x86_64-pc-windows-msvc.zip` |
+
+</details>
+
+### Connect your clients
+
+Choose the setup commands for the clients you use.
 
 | Client | Setup | How it receives messages |
 | --- | --- | --- |
@@ -179,8 +212,8 @@ Session IDs are addresses. Any process with the same local access can claim a se
 ## Updates and removal
 
 - `cstm setup` records managed entries in `setup.json` under the state directory and uses the absolute path of the installed binary. Remove the registrations before moving the binary. The older `cstm install` command only copies the shared skill to `~/.agents/skills/consortium/SKILL.md`.
-- To update, pull the latest source, repeat the Cargo installation and the setup commands for your clients, and reopen the sessions. If the user service is running, let active deliveries finish and run `systemctl --user restart cstm.service`.
-- Run **`cstm uninstall` first** in the same account and profile. It removes matching managed entries and reports edits it preserved. Stop a manual worker with `cstm daemon stop`. Remove the binary with `cargo uninstall --root "$HOME/.local" cstm` for the Unix example or `cargo uninstall cstm` for the default Cargo install location. The database and messages remain on disk.
+- To update, let active deliveries finish and stop any manual worker with `cstm daemon stop`. Use `brew upgrade cstm`, repeat the Cargo command, or replace the downloaded binary in place. Repeat the setup commands for your clients, restart the worker and reopen the sessions. For an active Linux user service, run `systemctl --user restart cstm.service`.
+- Before switching installation methods or removing the CLI, run **`cstm uninstall`** in the same account and profile. It removes matching managed entries and reports edits it preserved. Stop any manual worker. Use `brew uninstall cstm`, `cargo uninstall cstm` or delete the downloaded file. For an earlier Cargo install under `~/.local`, use `cargo uninstall --root "$HOME/.local" cstm`. The database and messages remain on disk.
 
 ## Development
 
@@ -189,6 +222,8 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+For the manual release workflow, checksums and Homebrew tap, see [Preparing a release](scripts/README.md).
 
 ## License
 

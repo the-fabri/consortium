@@ -6,6 +6,10 @@ use std::{
 };
 fn isolated(home: &tempfile::TempDir) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_cstm"));
+    isolate(&mut c, home);
+    c
+}
+fn isolate(c: &mut Command, home: &tempfile::TempDir) {
     c.env("HOME", home.path())
         .env("USERPROFILE", home.path())
         .env("LOCALAPPDATA", home.path().join(".local/state"))
@@ -14,8 +18,38 @@ fn isolated(home: &tempfile::TempDir) -> Command {
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("XDG_STATE_HOME")
         .env_remove("XDG_CONFIG_HOME");
-    c
 }
+
+#[cfg(unix)]
+#[test]
+fn homebrew_upgrade_keeps_the_registered_hook_path() {
+    let home = tempfile::tempdir().unwrap();
+    let prefix = home.path().canonicalize().unwrap().join("brew");
+    let opt = prefix.join("opt/cstm");
+    let hooks = home.path().join(".gemini/config/hooks.json");
+    fs::create_dir_all(opt.parent().unwrap()).unwrap();
+    for version in ["1", "2"] {
+        let keg = prefix.join("Cellar/cstm").join(version);
+        let binary = keg.join("bin/cstm");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_cstm"), &binary).unwrap();
+        if version == "2" {
+            fs::remove_file(&opt).unwrap();
+            fs::remove_dir_all(prefix.join("Cellar/cstm/1")).unwrap();
+        }
+        std::os::unix::fs::symlink(&keg, &opt).unwrap();
+        let mut cmd = Command::new(&binary);
+        isolate(&mut cmd, &home);
+        let result = cmd.args(["setup", "agy"]).output().unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        let config: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+        assert_eq!(
+            config["consortium"]["Stop"][0]["command"],
+            format!("'{}' hook stop", opt.join("bin/cstm").display())
+        );
+    }
+}
+
 #[test]
 fn agy_setup_and_uninstall_only_manage_owned_entries() {
     let home = tempfile::tempdir().unwrap();

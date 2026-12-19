@@ -18,20 +18,57 @@ Antigravity와 Claude Code의 훅은 Codex 데몬과 독립적으로 동작합�
 
 ## 빠른 시작
 
-Git, Rust와 Cargo, C 컴파일러가 필요합니다. SQLite는 바이너리에 포함됩니다. Codex, Antigravity, Claude Code를 함께 쓰고 사용자 systemd를 사용할 수 있는 Linux 환경에서는 다음과 같이 설치합니다.
+### CLI 설치
+
+**첫 릴리스가 나오기 전에는** Cargo와 C 컴파일러를 준비하고 Git 저장소에서 직접 설치하세요. SQLite는 실행 파일에 포함됩니다.
 
 ```sh
-git clone https://github.com/the-fabri/consortium.git
-cd consortium
-cargo install --path . --locked --root "$HOME/.local"
-export PATH="$HOME/.local/bin:$PATH"
-cstm setup --service
-cstm doctor
+cargo install --locked --git https://github.com/the-fabri/consortium.git cstm
+cstm --version
 ```
 
-macOS에서는 위 설치 명령에서 `--service`를 생략합니다. Windows에서는 같은 저장소를 복제한 후 Rust와 C 빌드 도구를 사용할 수 있는 셸에서 `cargo install --path . --locked`로 설치하고 `cstm setup`을 실행합니다. 두 환경 모두 [Codex 연결](#codex)을 설정한 후 `cstm daemon start`를 실행하세요.
+터미널과 하네스에서 실행하는 셸의 PATH에 설치 디렉터리를 추가하세요. Cargo의 기본 설치 경로는 Unix에서 `~/.cargo/bin`, Windows에서 `%USERPROFILE%\.cargo\bin`입니다.
 
-`setup`은 공통 스킬, Codex MCP, Antigravity 훅, Claude Code 스킬과 훅을 현재 사용자에게 등록합니다. Linux 전용 옵션인 `--service`는 Codex 전달 데몬을 사용자 서비스로 등록하고 즉시 시작합니다. 로그인 세션이 없어도 사용자 서비스 관리자가 실행되는 환경에서는 로그아웃 후에도 동작할 수 있습니다. 하나의 하네스만 설정하려면 `cstm setup codex --service`, `cstm setup agy`, `cstm setup claude` 중 하나를 사용합니다. 서비스 없이 Codex를 쓸 때는 `cstm daemon start`로 직접 시작합니다.
+<details>
+<summary>첫 릴리스와 Homebrew tap 공개 후 사용할 수 있는 설치 방법</summary>
+
+아래 방법 중 하나를 선택하세요. 실행 파일만 설치하면 하네스 설정은 바뀌지 않습니다.
+
+- **Homebrew**를 사용하는 macOS와 Linux 환경에서는 ARM64와 x64를 지원합니다.
+
+  ```sh
+  brew install the-fabri/tap/cstm
+  ```
+
+- **[cargo-binstall](https://github.com/cargo-bins/cargo-binstall)**을 사용하면 macOS, Linux, Windows에서 이 저장소의 패키지 정보를 읽고 미리 빌드한 실행 파일만 설치합니다.
+
+  ```sh
+  cargo binstall --git https://github.com/the-fabri/consortium.git --strategies crate-meta-data cstm
+  ```
+
+- **[직접 다운로드](https://github.com/the-fabri/consortium/releases)**할 때는 아래 표에서 압축 파일을 선택하세요. `shasum -a 256`, `sha256sum` 또는 PowerShell의 `Get-FileHash`로 계산한 SHA-256 값이 `SHA256SUMS`와 일치하는지 확인하세요. 압축을 풀고 `cstm` 또는 `cstm.exe`를 PATH에 등록된 고정 경로에 두세요.
+
+  | 운영체제와 CPU | 압축 파일 |
+  | --- | --- |
+  | macOS, Apple Silicon | `cstm-aarch64-apple-darwin.tar.gz` |
+  | macOS, Intel | `cstm-x86_64-apple-darwin.tar.gz` |
+  | Linux, ARM64 (glibc) | `cstm-aarch64-unknown-linux-gnu.tar.gz` |
+  | Linux, x64 (glibc) | `cstm-x86_64-unknown-linux-gnu.tar.gz` |
+  | Windows, x64 | `cstm-x86_64-pc-windows-msvc.zip` |
+
+</details>
+
+### 사용할 하네스 선택
+
+사용하는 하네스에 해당하는 명령을 실행하세요. 설정이 끝나면 `cstm doctor`로 연결 상태를 확인합니다.
+
+| 하네스 | 설정 명령 | 수신 방식 |
+| --- | --- | --- |
+| [Codex](#codex) | `cstm setup codex` | 로컬 데몬이 실행 중인 대화에 도구 결과를 전달합니다. |
+| [Antigravity](#antigravity) | `cstm setup agy` | 백그라운드 수신기가 알림을 전달합니다. 대화 재개 후 첫 입력 때 복구를 시도합니다. |
+| [Claude Code](#claude-code) | `cstm setup claude` | 백그라운드 훅이 대화를 깨우고 재개 시 수신을 다시 시작합니다. |
+
+세 하네스를 모두 등록하려면 `cstm setup`을 실행하세요. 이 명령은 공통 스킬, Codex MCP, Antigravity 훅, Claude Code 스킬과 훅을 현재 사용자에게 등록합니다. Linux 전용 옵션인 `--service`는 Codex 전달 데몬을 사용자 서비스로 등록하고 즉시 시작합니다. 로그인 세션이 없어도 사용자 서비스 관리자가 실행되는 환경에서는 로그아웃 후에도 동작할 수 있습니다. Codex만 서비스와 함께 등록할 때는 `cstm setup codex --service`를 사용합니다. 서비스를 사용하지 않는 경우 [Codex 연결](#codex)을 설정하고 `cstm daemon start`로 직접 시작합니다.
 
 DM이 대기 중인 에이전트를 깨우면 모델 사용량이 발생할 수 있습니다. 메시지는 로컬 DB에 평문으로 저장되며 수신한 에이전트의 모델 제공업체로 전달될 수 있습니다.
 
@@ -63,8 +100,8 @@ cstm reply 2 'src/store.rs를 확인해 주세요.'
 
 - `cstm doctor`를 일반 터미널에서 실행하면 바이너리, 스킬, DB, 각 하네스 설정, systemd와 소켓 연결 상태를 확인할 수 있습니다. 샌드박스에서 소켓 접근이 차단되면 데몬이 실행 중이어도 해당 환경에서 연결할 수 없다고 표시합니다.
 - 공통 스킬은 `~/.agents/skills/consortium/SKILL.md`에 설치합니다. `cstm install`은 스킬만 복사하는 기존 명령입니다. 버전 관리와 제거가 필요하면 처음부터 `setup`으로 설치하세요.
-- Linux에서 사용자 서비스를 업데이트하려면 같은 경로에 `cargo install --path . --locked --root "$HOME/.local"`을 다시 실행하고 `cstm setup --service`를 실행합니다. 기존 서비스가 실행 중이면 진행 중인 전달이 끝난 뒤 `systemctl --user restart cstm.service`로 새 바이너리를 적용합니다. MCP도 다음 하네스 실행에서 새 버전을 사용합니다.
-- 제거하려면 설치했던 계정과 환경에서 **먼저** `cstm uninstall`을 실행합니다. 설치 기록과 일치하는 사용자 서비스, MCP, Hook, 스킬만 등록 해제합니다. 사용자가 수정한 항목은 그대로 두고 목록에 표시합니다. JSON 출력에서는 `preserved_modified`에 해당 목록이 담깁니다. 수동 데몬은 별도로 `cstm daemon stop`으로 종료합니다. 바이너리까지 제거하려면 Unix 설치 예시에서는 `cargo uninstall --root "$HOME/.local" cstm`을, Cargo 기본 경로에 설치했다면 `cargo uninstall cstm`을 실행합니다. DB와 메시지는 남습니다.
+- 업데이트할 때는 진행 중인 전달이 끝날 때까지 기다린 뒤 수동 데몬을 `cstm daemon stop`으로 종료하세요. Homebrew에서는 `brew upgrade cstm`을 실행하고, Cargo에서는 설치 명령을 다시 실행합니다. 직접 내려받았다면 같은 경로의 실행 파일을 교체하세요. 사용 중인 하네스별 설정 명령을 다시 실행하고 데몬을 재시작한 후 세션을 다시 여세요. 실행 중인 Linux 사용자 서비스는 `systemctl --user restart cstm.service`로 재시작합니다.
+- 설치 방법을 바꾸거나 CLI를 제거하려면 설치했던 계정과 환경에서 **먼저** `cstm uninstall`을 실행합니다. 설치 기록과 일치하는 사용자 서비스, MCP, 훅, 스킬만 등록 해제합니다. 사용자가 수정한 항목은 그대로 두고 목록에 표시합니다. JSON 출력에서는 `preserved_modified`에 해당 목록이 담깁니다. 수동 데몬은 `cstm daemon stop`으로 종료합니다. 이후 `brew uninstall cstm` 또는 `cargo uninstall cstm`을 실행하거나 직접 내려받은 파일을 삭제하세요. 이전에 Cargo로 `~/.local`에 설치했다면 `cargo uninstall --root "$HOME/.local" cstm`을 사용합니다. DB와 메시지는 남습니다.
 - `setup`은 바이너리의 절대 경로를 사용합니다. 경로를 옮기려면 기존 위치에서 등록을 해제한 뒤 새 위치에서 설정하세요. 관리 기록은 상태 디렉터리의 `setup.json`에 저장합니다.
 
 새 명령마다 별도의 프로세스로 실행해도 세션 식별자가 같으면 기존 참여 관계가 유지됩니다. `--session 하네스:ID`, `CSTM_SESSION`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` 순서로 식별자를 선택합니다. 자동 식별을 사용하려면 하네스가 실행하는 셸에서 호출하세요.
@@ -194,6 +231,8 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+운영체제별 실행 파일과 체크섬, Homebrew 포뮬러를 만들려면 [릴리스 준비 절차](scripts/README.md)를 참고하세요.
 
 ## 라이선스
 

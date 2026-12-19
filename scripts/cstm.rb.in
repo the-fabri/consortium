@@ -1,0 +1,46 @@
+class Cstm < Formula
+  desc "Local direct messaging between agent sessions"
+  homepage "https://github.com/the-fabri/consortium"
+  version "@VERSION@"
+  license any_of: ["MIT", "Apache-2.0"]
+
+  on_macos do
+    on_arm do
+      url "https://github.com/the-fabri/consortium/releases/download/v#{version}/cstm-aarch64-apple-darwin.tar.gz"
+      sha256 "@aarch64-apple-darwin@"
+    end
+
+    on_intel do
+      url "https://github.com/the-fabri/consortium/releases/download/v#{version}/cstm-x86_64-apple-darwin.tar.gz"
+      sha256 "@x86_64-apple-darwin@"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/the-fabri/consortium/releases/download/v#{version}/cstm-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "@aarch64-unknown-linux-gnu@"
+    end
+
+    on_intel do
+      url "https://github.com/the-fabri/consortium/releases/download/v#{version}/cstm-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "@x86_64-unknown-linux-gnu@"
+    end
+  end
+
+  def install
+    bin.install "cstm"
+  end
+
+  def caveats
+    <<~EOS
+      Run cstm setup codex, cstm setup agy, or cstm setup claude for each client you use.
+      Check your installation with cstm doctor.
+      Run cstm uninstall before removing the formula.
+    EOS
+  end
+
+  test do
+    assert_equal "cstm #{version}", shell_output("#{bin}/cstm --version").strip
+  end
+end

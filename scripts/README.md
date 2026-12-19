@@ -1,0 +1,11 @@
+# Preparing a cstm release
+
+Run [Package cstm](../.github/workflows/package.yml) manually on the commit you intend to release. The workflow has read-only repository access. It runs native tests, builds each binary with the lockfile, extracts it from the archive and checks its version. The final job collects five archives, `SHA256SUMS` and a generated Homebrew formula into the `cstm-release` artifact.
+
+1. Check that the run's commit matches the intended tag and that the tag is `v` followed by the version in [Cargo.toml](../Cargo.toml). The cargo-binstall metadata uses that version to locate the archives. Its `--git` mode reads the default branch, so keep that branch on the released version until the next release is ready.
+2. Download the artifact from that run into a fresh directory. Verify it with `sha256sum -c SHA256SUMS` or `shasum -a 256 -c SHA256SUMS`.
+3. Attach the five archives and `SHA256SUMS` to the matching GitHub release draft. Check the target commit and update the release notes before publishing. Keep the exact filenames and bytes.
+4. After publication, put the generated `cstm.rb` in `Formula/cstm.rb` in the separate `the-fabri/homebrew-tap` repository. Review the release URLs and checksums before publishing the tap update. Run `brew install the-fabri/tap/cstm` and `brew test the-fabri/tap/cstm` in a clean environment. Also check the cargo-binstall command in the README.
+5. Once both installation methods are available, update the availability notices in both READMEs.
+
+To test a single archive locally, run `cargo build --release --locked`, then `python3 scripts/package.py TARGET` with the host triple from `rustc -vV`. Use Python 3.12 or later. The archive goes into `target/dist/`. Assemble only archives from the same run.

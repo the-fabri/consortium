@@ -13,6 +13,21 @@ use tokio::{
     time::timeout,
 };
 
+// Homebrew removes old Cellar versions on upgrade. Only persist its stable
+// opt link when it actually selects this executable, even for direct invocations.
+pub fn homebrew_executable(exe: &Path) -> Option<PathBuf> {
+    let real = exe.canonicalize().ok()?;
+    if !real.ends_with("bin/cstm") {
+        return None;
+    }
+    let rack = real.ancestors().nth(3)?;
+    if !rack.ends_with("Cellar/cstm") {
+        return None;
+    }
+    let stable = rack.parent()?.parent()?.join("opt/cstm/bin/cstm");
+    (stable.canonicalize().ok()? == real).then_some(stable)
+}
+
 pub(super) fn default_state() -> Result<PathBuf> {
     Ok(match env::var_os("XDG_STATE_HOME") {
         Some(dir) => PathBuf::from(dir),

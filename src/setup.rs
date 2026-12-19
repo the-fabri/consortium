@@ -30,7 +30,10 @@ impl Paths {
         let config = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .unwrap_or(user.join(".config"));
-        let exe = env::current_exe()?
+        let exe = env::current_exe()?;
+        #[cfg(unix)]
+        let exe = platform::homebrew_executable(&exe).unwrap_or(exe);
+        let exe = exe
             .into_os_string()
             .into_string()
             .map_err(|_| anyhow::anyhow!("expected UTF-8 executable path"))?;
