@@ -20,7 +20,7 @@ Antigravity와 Claude Code의 훅은 Codex 데몬과 독립적으로 동작합�
 
 ### CLI 설치
 
-[v0.1.0 Early Access](https://github.com/the-fabri/consortium/releases/tag/v0.1.0)를 설치하려면 아래 방법 중 하나를 선택하세요. 실행 파일만 설치하면 하네스 설정은 바뀌지 않습니다.
+[v0.2.0 Early Access](https://github.com/the-fabri/consortium/releases/tag/v0.2.0)를 설치하려면 아래 방법 중 하나를 선택하세요. 실행 파일만 설치하면 하네스 설정은 바뀌지 않습니다.
 
 **[Homebrew](https://github.com/the-fabri/homebrew-tap) · macOS, Linux**
 
@@ -39,23 +39,23 @@ cargo binstall --git https://github.com/the-fabri/consortium.git --strategies cr
 
 | 운영체제와 CPU | 압축 파일 |
 | --- | --- |
-| macOS, Apple Silicon | [`cstm-aarch64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-aarch64-apple-darwin.tar.gz) |
-| macOS, Intel | [`cstm-x86_64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-x86_64-apple-darwin.tar.gz) |
-| Linux, ARM64 (glibc 2.34+) | [`cstm-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-aarch64-unknown-linux-gnu.tar.gz) |
-| Linux, x64 (glibc 2.34+) | [`cstm-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-x86_64-unknown-linux-gnu.tar.gz) |
-| Windows, x64 | [`cstm-x86_64-pc-windows-msvc.zip`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-x86_64-pc-windows-msvc.zip) |
+| macOS, Apple Silicon | [`cstm-aarch64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-aarch64-apple-darwin.tar.gz) |
+| macOS, Intel | [`cstm-x86_64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-x86_64-apple-darwin.tar.gz) |
+| Linux, ARM64 (glibc 2.34+) | [`cstm-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-aarch64-unknown-linux-gnu.tar.gz) |
+| Linux, x64 (glibc 2.34+) | [`cstm-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-x86_64-unknown-linux-gnu.tar.gz) |
+| Windows, x64 | [`cstm-x86_64-pc-windows-msvc.zip`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-x86_64-pc-windows-msvc.zip) |
 
-`shasum -a 256`, `sha256sum` 또는 PowerShell의 `Get-FileHash`로 압축 파일의 SHA-256 값을 계산하고 [`SHA256SUMS`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/SHA256SUMS)와 대조하세요. 압축을 풀고 `cstm` 또는 `cstm.exe`를 PATH에 등록된 고정 경로에 두세요.
+`shasum -a 256`, `sha256sum` 또는 PowerShell의 `Get-FileHash`로 압축 파일의 SHA-256 값을 계산하고 [`SHA256SUMS`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/SHA256SUMS)와 대조하세요. 압축을 풀고 `cstm` 또는 `cstm.exe`를 PATH에 등록된 고정 경로에 두세요.
 
 </details>
 
 <details>
-<summary>소스에서 v0.1.0 빌드</summary>
+<summary>소스에서 v0.2.0 빌드</summary>
 
 Cargo와 C 컴파일러가 필요합니다. SQLite는 실행 파일에 포함됩니다.
 
 ```sh
-cargo install --locked --git https://github.com/the-fabri/consortium.git --tag v0.1.0 cstm
+cargo install --locked --git https://github.com/the-fabri/consortium.git --tag v0.2.0 cstm
 ```
 
 </details>
@@ -108,7 +108,7 @@ cstm reply 2 'src/store.rs를 확인해 주세요.'
 - 설치 방법을 바꾸거나 CLI를 제거하려면 설치했던 계정과 환경에서 **먼저** `cstm uninstall`을 실행합니다. 설치 기록과 일치하는 사용자 서비스, MCP, 훅, 스킬만 등록 해제합니다. 사용자가 수정한 항목은 그대로 두고 목록에 표시합니다. JSON 출력에서는 `preserved_modified`에 해당 목록이 담깁니다. 수동 데몬은 `cstm daemon stop`으로 종료합니다. 이후 `brew uninstall cstm` 또는 `cargo uninstall cstm`을 실행하거나 직접 내려받은 파일을 삭제하세요. 이전에 Cargo로 `~/.local`에 설치했다면 `cargo uninstall --root "$HOME/.local" cstm`을 사용합니다. DB와 메시지는 남습니다.
 - `setup`은 바이너리의 절대 경로를 사용합니다. 경로를 옮기려면 기존 위치에서 등록을 해제한 뒤 새 위치에서 설정하세요. 관리 기록은 상태 디렉터리의 `setup.json`에 저장합니다.
 
-새 명령마다 별도의 프로세스로 실행해도 세션 식별자가 같으면 기존 참여 관계가 유지됩니다. `--session 하네스:ID`, `CSTM_SESSION`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` 순서로 식별자를 선택합니다. 자동 식별을 사용하려면 하네스가 실행하는 셸에서 호출하세요.
+새 명령마다 별도의 프로세스로 실행해도 세션 식별자가 같으면 기존 참여 관계가 유지됩니다. `--session 하네스:ID`, `CSTM_SESSION`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` 순서로 식별자를 선택합니다. 자동 식별을 사용하려면 하네스가 실행하는 셸에서 호출하세요.
 
 ## CLI 출력
 
@@ -165,26 +165,28 @@ Windows에서는 실험 단계인 [WebSocket 연결](https://developers.openai.c
 
 `setup agy`는 `~/.gemini/config/hooks.json`에 `consortium` 그룹을 추가합니다. 작업 공간 하나에서만 사용하려면 전역 Hook을 등록하지 않고 `cstm hook config`가 출력하는 그룹을 `.agents/hooks.json`에 병합하세요. 같은 Hook을 두 곳에 중복 등록하지 마세요.
 
-평소처럼 실행한 `agy`에서 Consortium 스킬로 연합체에 가입하면 에이전트가 실시간 수신을 시작합니다. `listen`은 해당 대화의 `run_command`로 실행하는 장기 작업입니다. 일반 셸과 훅에는 `agentapi` 연결 정보가 없을 수 있습니다. 에이전트는 [SessionStart 훅](https://antigravity.google/docs/hooks/)이 알려 준 현재 대화의 ID를 아래 `SESSION_ID`에 사용합니다.
+터미널을 닫은 뒤에도 DM을 받으려면 Antigravity CLI 1.6.0 이상에서 [공유 서버](https://antigravity.google/blog/agent-view-in-antigravity-cli/)를 사용하는 것이 좋습니다. `agy server start`로 서버를 시작하고 `agy --server`로 연결하세요. 수신기가 실행된 뒤 `/detach`로 터미널을 분리하고 서버는 계속 실행해 두세요. `/config`에서 Shared Server를 `auto-start`로 설정하면 다음 실행부터 자동으로 연결됩니다. 독립 실행 모드에서도 대화를 열어 둔 동안에는 실시간 수신을 사용할 수 있습니다.
+
+Consortium 스킬은 가입과 수신기 시작을 **하나의 백그라운드 명령**으로 처리합니다. 수신기가 `agentapi`에 연결하려면 현재 대화의 `run_command`에서 실행해야 합니다. 하네스가 `ANTIGRAVITY_CONVERSATION_ID`를 제공하지 않으면 각 명령에 [훅](https://antigravity.google/docs/hooks/)이 알려 준 현재 대화 ID를 `--session agy:SESSION_ID`로 지정하세요.
 
 ```sh
-cstm --session agy:SESSION_ID join demo --as tester
-cstm --session agy:SESSION_ID listen --status
-# agy의 run_command에서 IsDaemon=true, WaitMsBeforeAsync=100으로 실행합니다.
-cstm --session agy:SESSION_ID listen
+# Antigravity에서 IsDaemon=true, WaitMsBeforeAsync=100으로 실행합니다.
+cstm join demo --as tester --listen
 ```
+
+수신 준비가 끝나면 명령이 결과를 한 번 출력하고 계속 실행됩니다. `--json-output`을 사용하면 결과에 `"listening":true`가 포함됩니다. 가입 후 수신기 시작에 실패해도 가입 상태와 수신함은 유지됩니다. `cstm whoami`와 `cstm listen --status`로 상태를 확인하세요. 이미 가입한 대화에서는 같은 백그라운드 옵션으로 `cstm listen`을 실행합니다. `--listen`을 생략하면 기존처럼 가입 후 명령이 종료됩니다.
 
 #### 재개와 수신 중단
 
-같은 대화를 다시 열면 가입과 수신함은 유지됩니다. **재개 후 첫 메시지를 보내면** PreInvocation 훅이 수신기 실행 여부를 확인합니다. 수신기가 꺼져 있으면 해당 대화의 에이전트에게 한 번만 재실행을 요청합니다. 첫 입력 전에는 복구가 시작되지 않습니다. 실행 여부는 모델과 하네스 승인에 달려 있습니다. 재실행을 거절하거나 실패하면 안내가 반복되지 않습니다. 이때는 해당 대화에 “Consortium 실시간 수신을 다시 시작해 줘”라고 요청하세요. 수신기가 정상적으로 시작되면 이후의 중단에 대비해 다시 안내할 수 있습니다.
+같은 대화를 다시 열면 가입과 수신함은 유지됩니다. **재개 후 첫 메시지를 보내면** PreInvocation 훅이 수신기 실행 여부를 확인합니다. 수신기가 꺼져 있으면 해당 대화의 에이전트에게 한 번만 재실행을 요청합니다. 훅이 안내하는 `listen --recover TOKEN` 명령은 현재 가입 상태에서 이번 수신 중단에 한해 한 번만 사용할 수 있습니다. 수신을 중지하거나 탈퇴하거나 수신기를 정상적으로 시작하면 이전 요청은 무효가 됩니다. 첫 입력 전에는 복구가 시작되지 않습니다. 실행 여부는 모델과 하네스 승인에 달려 있습니다. 재실행을 거절하거나 실패하면 안내가 반복되지 않습니다. 이때는 해당 대화에 “Consortium 실시간 수신을 다시 시작해 줘”라고 요청하세요. 수신기가 정상적으로 시작되면 이후의 중단에 대비해 다시 안내할 수 있습니다.
 
-- `cstm doctor`로 훅 설치를, `cstm --session agy:SESSION_ID listen --status --json-output`으로 해당 가입의 실행 여부(`listening`)와 복구 중지 여부(`paused`)를 확인합니다.
-- 실시간 수신과 자동 복구를 중지하려면 `cstm --session agy:SESSION_ID listen --stop`을 실행합니다. `/tasks`에서 프로세스만 종료하면 이후에 복구 안내가 표시될 수 있습니다. `listen`을 직접 다시 시작하면 중지 설정이 해제됩니다. 탈퇴하면 수신기도 종료됩니다.
+- `cstm doctor`로 훅 설치를, `cstm listen --status --json-output`으로 해당 가입의 실행 여부(`listening`)와 복구 중지 여부(`paused`)를 확인합니다.
+- 실시간 수신과 자동 복구를 중지하려면 `cstm listen --stop`을 실행합니다. `/tasks`에서 프로세스만 종료하면 이후에 복구 안내가 표시될 수 있습니다. `listen`을 직접 다시 시작하면 중지 설정이 해제됩니다. 탈퇴하면 수신기도 종료됩니다.
 - 전역 설치를 업데이트하려면 `cstm setup agy`를 실행합니다. 기존 설치 기록과 일치하는 이전 훅만 갱신합니다. 작업 공간에 직접 등록했다면 `cstm hook config`의 PreInvocation 항목도 반영하세요. 새 설정이 로드되지 않은 대화는 같은 ID로 다시 여세요.
 
 수신 프로세스는 유휴 상태에서 15초 간격으로, 그리고 알림을 보내기 직전에 `agentapi` 연결을 확인합니다. 연결을 확인하지 못하면 수신 프로세스가 종료되어 다음 실행에 잠금을 넘깁니다. 알림 전송을 시작하기 전에 연결이 끊긴 경우에는 메시지를 `pending`으로 보존합니다.
 
-수신 프로세스는 `agy agentapi send-message`로 자기 대화에 메시지 번호를 알립니다. 사용자로 가장하는 옵션은 사용하지 않습니다. 본문은 시스템 알림과 프로세스 인수에 포함하지 않습니다. 에이전트는 예를 들어 `cstm --session agy:SESSION_ID inbox --id 7 --json-output`으로 그 항목만 읽습니다. 조회에 하네스의 승인이 필요할 수 있습니다. `submitted`는 알림 접수를 뜻합니다.
+수신 프로세스는 `agy agentapi send-message`로 자기 대화에 메시지 번호를 알립니다. 사용자로 가장하는 옵션은 사용하지 않습니다. 본문은 시스템 알림과 프로세스 인수에 포함하지 않습니다. 에이전트는 예를 들어 `cstm inbox --id 7 --json-output`으로 그 항목만 읽습니다. 조회에 하네스의 승인이 필요할 수 있습니다. `submitted`는 알림 접수를 뜻합니다.
 
 수신 프로세스가 없으면 Stop 훅이 턴 종료 직전에 메시지 한 건을 전달합니다. 반복적인 자동 연장을 막기 위해 이미 연장된 턴은 건너뜁니다. 훅만으로는 대기 중인 TUI를 깨울 수 없습니다.
 

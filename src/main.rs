@@ -18,7 +18,7 @@ use std::{env, fs, path::PathBuf};
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// codex:THREAD_ID, agy:SESSION_ID or claude:SESSION_ID (auto-detected in Codex and Claude Code)
+    /// codex:THREAD_ID, agy:SESSION_ID or claude:SESSION_ID (auto-detected in supported harnesses)
     #[arg(long, global = true)]
     session: Option<String>,
     /// Print machine-readable JSON instead of the terminal view
@@ -45,6 +45,9 @@ enum Command {
         name: String,
         #[arg(long = "as")]
         alias: String,
+        /// Start live delivery in the same Antigravity background task
+        #[arg(long)]
+        listen: bool,
     },
     /// Leave and release your alias
     Leave,
@@ -74,6 +77,9 @@ enum Command {
         /// Stop live notifications and suppress automatic recovery until started manually
         #[arg(long, conflicts_with = "status")]
         stop: bool,
+        /// Use the current Antigravity hook's one-time recovery request
+        #[arg(long, value_name = "TOKEN", conflicts_with_all = ["status", "stop"])]
+        recover: Option<String>,
     },
     /// Show messages exchanged with a participant
     History { alias: String },
@@ -219,7 +225,6 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    use std::io::Write;
     let result = match cli.command.clone() {
         Command::Daemon { action } => daemon::manage(action).await?,
         Command::Install => install()?,
@@ -238,6 +243,11 @@ async fn run(cli: Cli) -> Result<()> {
                 .session
                 .or_else(|| env::var("CSTM_SESSION").ok())
                 .or_else(|| {
+                    env::var("ANTIGRAVITY_CONVERSATION_ID")
+                        .ok()
+                        .map(|id| format!("agy:{id}"))
+                })
+                .or_else(|| {
                     env::var("CLAUDE_CODE_SESSION_ID")
                         .ok()
                         .map(|id| format!("claude:{id}"))
@@ -247,14 +257,35 @@ async fn run(cli: Cli) -> Result<()> {
                         .ok()
                         .map(|id| format!("codex:{id}"))
                 });
-            if let Command::Listen { status, stop } = cmd {
-                agy::listen(session.as_deref(), status, stop).await?
+            if let Command::Join {
+                name,
+                alias,
+                listen: true,
+            } = cmd
+            {
+                return agy::join_and_listen(session.as_deref(), &name, &alias, |result| {
+                    print_result(&cli.command, cli.json_output, result)
+                })
+                .await;
+            }
+            if let Command::Listen {
+                status,
+                stop,
+                recover,
+            } = cmd
+            {
+                agy::listen(session.as_deref(), status, stop, recover.as_deref()).await?
             } else {
                 store::execute(&mut store::open()?, session.as_deref(), cmd)?
             }
         }
     };
-    let view = match (&cli.command, cli.json_output) {
+    print_result(&cli.command, cli.json_output, result)
+}
+
+fn print_result(command: &Command, json_output: bool, result: Value) -> Result<()> {
+    use std::io::Write;
+    let view = match (command, json_output) {
         (
             Command::Hook {
                 action: Hook::Config,

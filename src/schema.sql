@@ -16,7 +16,14 @@ CREATE TABLE IF NOT EXISTS preferences(
 -- suppresses reminders until a listener starts successfully.
 CREATE TABLE IF NOT EXISTS agy_recovery(
     member INTEGER PRIMARY KEY REFERENCES members ON DELETE CASCADE,
+    -- Count stop requests since the last successful start (zero means unpaused).
     paused INTEGER NOT NULL DEFAULT 0
+);
+-- A recovery command is valid for one attempt during this outage only.
+-- Deleting the reminder on successful startup also invalidates the command.
+CREATE TABLE IF NOT EXISTS agy_recovery_request(
+    member INTEGER PRIMARY KEY REFERENCES agy_recovery(member) ON DELETE CASCADE,
+    token TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0
 );
 -- Only the latest Claude Code hook for a membership may wake the session.
 CREATE TABLE IF NOT EXISTS claude_watch(

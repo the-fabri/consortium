@@ -236,6 +236,18 @@ fn pre_invocation(home: &tempfile::TempDir, id: &str, invocation: u32) -> Value 
     serde_json::from_slice(&result.stdout).unwrap()
 }
 
+fn recovery_token(notice: &Value) -> &str {
+    notice["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .split_once(" listen --recover ")
+        .unwrap()
+        .1
+        .split_once('`')
+        .unwrap()
+        .0
+}
+
 #[test]
 fn recovery_only_notifies_once_per_outage_and_never_claims_messages() {
     let dir = tempfile::tempdir().unwrap();
@@ -260,7 +272,141 @@ fn recovery_only_notifies_once_per_outage_and_never_claims_messages() {
     b(&["leave"]);
     assert_eq!(pre_invocation(&dir, "b", 0), empty);
     b(&["join", "trial", "--as", "target"]);
-    assert_eq!(pre_invocation(&dir, "b", 0), first);
+    let next = pre_invocation(&dir, "b", 0);
+    assert_ne!(recovery_token(&first), recovery_token(&next));
+}
+
+#[test]
+fn stale_recovery_cannot_unpause_or_switch_memberships() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = |args: &[&str]| run(&dir, "agy:b", args);
+    let reject = |notice: &Value| {
+        let out = Command::new(env!("CARGO_BIN_EXE_cstm"))
+            .env("CSTM_HOME", dir.path().join("state"))
+            .env("PATH", dir.path())
+            .args([
+                "--session",
+                "agy:b",
+                "listen",
+                "--recover",
+                recovery_token(notice),
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("recovery request expired"));
+    };
+    b(&["create", "trial"]);
+    b(&["join", "trial", "--as", "target"]);
+    let old = pre_invocation(&dir, "b", 0);
+    b(&["listen", "--stop"]);
+    reject(&old);
+    assert_eq!(b(&["listen", "--status"])["paused"], true);
+    b(&["leave"]);
+    b(&["join", "trial", "--as", "target"]);
+    let current = pre_invocation(&dir, "b", 0);
+    reject(&old);
+    b(&["listen", "--stop"]);
+    reject(&old);
+    reject(&current);
+    assert_eq!(b(&["listen", "--status"])["paused"], true);
+}
+
+#[test]
+fn agy_join_uses_current_conversation_and_preserves_membership_on_startup_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    run(&dir, "mock:sender", &["create", "trial"]);
+    let args = [
+        "join",
+        "trial",
+        "--as",
+        "target",
+        "--listen",
+        "--json-output",
+    ];
+    assert!(!cli(&dir, "codex:outer", &args[..5]).status.success());
+    let mut agy = Command::new(env!("CARGO_BIN_EXE_cstm"));
+    agy.env("CSTM_HOME", dir.path().join("state"))
+        .env("PATH", dir.path())
+        .env_remove("CSTM_SESSION")
+        .env("CODEX_THREAD_ID", "outer")
+        .env("ANTIGRAVITY_ROOT_CONVERSATION_ID", "root")
+        .env("ANTIGRAVITY_CONVERSATION_ID", "current")
+        .args(args);
+    let out = agy.output().unwrap();
+    assert!(!out.status.success());
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(error["error"].as_str().unwrap().contains("joined, but"));
+    assert_eq!(run(&dir, "agy:current", &["whoami"])["alias"], "target");
+    assert!(!cli(&dir, "agy:root", &["whoami"]).status.success());
+    assert!(!cli(&dir, "codex:outer", &["whoami"]).status.success());
+    let out = agy.env("CSTM_SESSION", "agy:other").output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("join failed"));
+    assert!(!cli(&dir, "agy:other", &["whoami"]).status.success());
+}
+
+#[test]
+#[cfg(unix)]
+fn agy_join_reports_readiness_before_exit_and_delivers_to_its_membership() {
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("agy");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+test "$1" = agentapi && test "$3" = current || exit 1
+echo '{}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let sender = |args: &[&str]| run(&dir, "mock:sender", args);
+    sender(&["create", "trial"]);
+    sender(&["join", "trial", "--as", "source"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cstm"))
+        .env("CSTM_HOME", dir.path().join("state"))
+        .env("PATH", dir.path())
+        .env_remove("CSTM_SESSION")
+        .env("ANTIGRAVITY_CONVERSATION_ID", "current")
+        .args([
+            "join",
+            "trial",
+            "--as",
+            "target",
+            "--listen",
+            "--json-output",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let _ = tx.send(std::io::BufReader::new(stdout).lines().next());
+    });
+    let ready = rx.recv_timeout(Duration::from_secs(5));
+    if ready.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let ready: Value = serde_json::from_str(&ready.unwrap().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        ready,
+        serde_json::json!({"joined":"trial","alias":"target","listening":true})
+    );
+    assert!(child.try_wait().unwrap().is_none());
+    sender(&["send", "target", "hello"]);
+    for _ in 0..100 {
+        if sender(&["history", "target"])[0]["state"] == "submitted" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    run(&dir, "agy:current", &["listen", "--stop"]);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(sender(&["history", "target"])[0]["state"], "submitted");
 }
 
 #[test]
@@ -337,9 +483,22 @@ esac
     assert_eq!(fs::read_to_string(state.join("notices")).unwrap(), notices);
     assert_eq!(b(&["listen", "--status"])["listening"], false);
 
-    assert_eq!(pre_invocation(&dir, "b", 0), notice);
+    let next_notice = pre_invocation(&dir, "b", 0);
+    assert_ne!(recovery_token(&notice), recovery_token(&next_notice));
     fs::write(state.join("connected"), "").unwrap();
-    let mut child = listener.spawn().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cstm"))
+        .env("CSTM_HOME", &state)
+        .env("PATH", dir.path())
+        .args([
+            "--session",
+            "agy:b",
+            "listen",
+            "--recover",
+            recovery_token(&next_notice),
+        ])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     wait_until(|| b(&["listen", "--status"])["listening"] == true);
     assert_eq!(b(&["listen", "--stop"])["paused"], true);
     wait_until(|| child.try_wait().unwrap().is_some());
@@ -412,6 +571,7 @@ fn claude_resume_wakes_once_for_own_dm_then_opted_in_event() {
         .env("CSTM_HOME", dir.path().join("state"))
         .env_remove("CSTM_SESSION")
         .env("CODEX_THREAD_ID", "outer")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .env("CLAUDE_CODE_SESSION_ID", "one")
         .args(["join", "room", "--as", "bob"])
         .output()

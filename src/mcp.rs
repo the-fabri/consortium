@@ -42,6 +42,7 @@ fn parse(p: &Value) -> Result<(String, Command)> {
             name: field("name")?,
         },
         "join" => Command::Join {
+            listen: false,
             name: field("name")?,
             alias: field("alias")?,
         },

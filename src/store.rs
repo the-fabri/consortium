@@ -79,6 +79,24 @@ fn send(
         params![from.id,to.id,from.alias,to.alias,body,parent])?;
     Ok(json!({"id":db.last_insert_rowid(),"to":to.alias,"state":"pending"}))
 }
+pub fn insert_member(
+    db: &Connection,
+    sid: &str,
+    harness: &str,
+    name: &str,
+    alias: &str,
+) -> Result<i64> {
+    validate(alias)?;
+    db.execute(
+        "INSERT INTO members(room,alias,session,harness) VALUES(?,?,?,?)",
+        params![name, alias, sid, harness],
+    )
+    .context("join failed: check consortium, current membership and alias")?;
+    let me = find(db, "session=?", [sid])?;
+    event(db, &me, Event::Joined, &me.alias)?;
+    Ok(me.id)
+}
+
 pub fn execute(db: &mut Connection, sid: Option<&str>, cmd: Command) -> Result<Value> {
     use Command::*;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -111,15 +129,8 @@ pub fn execute(db: &mut Connection, sid: Option<&str>, cmd: Command) -> Result<V
             let (h, id) = sid.split_once(':').context("invalid session")?;
             validate(h)?;
             validate(id)?;
-            if let Join { name, alias } = other {
-                validate(&alias)?;
-                db.execute(
-                    "INSERT INTO members(room,alias,session,harness) VALUES(?,?,?,?)",
-                    params![name, alias, sid, h],
-                )
-                .context("join failed: check consortium, current membership and alias")?;
-                let me = find(db, "session=?", [sid])?;
-                event(db, &me, Event::Joined, &me.alias)?;
+            if let Join { name, alias, .. } = other {
+                insert_member(db, sid, h, &name, &alias)?;
                 json!({"joined":name,"alias":alias})
             } else {
                 let me =
@@ -217,31 +228,100 @@ pub fn membership(db: &Connection, session: &str) -> Result<Option<i64>> {
         .optional()?)
 }
 
-pub fn request_recovery(db: &Connection, member: i64) -> Result<bool> {
-    Ok(db.execute(
+pub fn request_recovery(db: &mut Connection, member: i64) -> Result<Option<String>> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if tx.execute(
         "INSERT OR IGNORE INTO agy_recovery(member) SELECT id FROM members WHERE active AND id=?",
         [member],
-    )? == 1)
+    )? == 0
+    {
+        return Ok(None);
+    }
+    let token = tx.query_row(
+        "INSERT INTO agy_recovery_request(member,token) VALUES(?,hex(randomblob(16))) RETURNING token",
+        [member], |row| row.get(0),
+    )?;
+    tx.commit()?;
+    Ok(Some(token))
+}
+
+// Consume the attempt before contacting agentapi, even if connection fails.
+pub fn claim_recovery(db: &Connection, member: i64, token: &str) -> Result<()> {
+    ensure!(
+        db.execute(
+            "UPDATE agy_recovery_request SET claimed=1
+         WHERE member=?1 AND token=?2 AND claimed=0 AND EXISTS(
+            SELECT 1 FROM agy_recovery r JOIN members m ON m.id=r.member
+            WHERE r.member=?1 AND m.active AND r.paused=0)",
+            params![member, token],
+        )? == 1,
+        "recovery request expired or already used"
+    );
+    Ok(())
+}
+
+// Read both values in one snapshot so a stop after this point wins.
+pub fn listener_state(db: &Connection, sid: &str) -> Result<Option<(i64, i64)>> {
+    Ok(db
+        .query_row(
+            "SELECT m.id,coalesce(r.paused,0) FROM members m
+         LEFT JOIN agy_recovery r ON r.member=m.id WHERE m.active AND m.session=?",
+            [sid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
 }
 
 pub fn pause_listener(db: &Connection, member: i64) -> Result<()> {
     db.execute(
-        "INSERT INTO agy_recovery(member,paused) VALUES(?,1) ON CONFLICT(member) DO UPDATE SET paused=1",
+        "INSERT INTO agy_recovery(member,paused) VALUES(?,1) ON CONFLICT(member) DO UPDATE SET paused=paused+1",
         [member],
     )?;
     Ok(())
 }
 
-pub fn listener_paused(db: &Connection, member: i64) -> Result<bool> {
+// Positive counts remain compatible with the original boolean pause flag.
+// A second stop during an explicit resume must supersede the first one.
+fn pause_count(db: &Connection, member: i64) -> Result<i64> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agy_recovery WHERE member=? AND paused)",
+        "SELECT coalesce((SELECT paused FROM agy_recovery WHERE member=?),0)",
         [member],
         |r| r.get(0),
     )?)
 }
 
-pub fn listener_started(db: &Connection, member: i64) -> Result<()> {
-    db.execute("DELETE FROM agy_recovery WHERE member=?", [member])?;
+pub fn listener_paused(db: &Connection, member: i64) -> Result<bool> {
+    Ok(pause_count(db, member)? != 0)
+}
+
+pub fn listener_started(
+    db: &mut Connection,
+    member: i64,
+    previous: i64,
+    recovery: Option<&str>,
+) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM members WHERE id=? AND active)",
+            [member],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "membership ended during listener startup"
+    );
+    ensure!(
+        pause_count(&tx, member)? == previous,
+        "listener state changed during startup"
+    );
+    // A manual restart can complete while the metadata check is in flight.
+    if let Some(token) = recovery {
+        ensure!(previous == 0 && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agy_recovery_request WHERE member=? AND token=? AND claimed=1)",
+            params![member, token], |row| row.get::<_,bool>(0),
+        )?, "recovery request expired during startup");
+    }
+    tx.execute("DELETE FROM agy_recovery WHERE member=?", [member])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -314,6 +394,50 @@ pub fn finish(db: &Connection, id: i64, result: Outcome) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_is_single_use_and_expires_if_another_listener_starts() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch("INSERT INTO rooms VALUES('r')")?;
+        let member = insert_member(&db, "agy:a", "agy", "r", "tester")?;
+        let token = request_recovery(&mut db, member)?.unwrap();
+        claim_recovery(&db, member, &token)?;
+        assert!(claim_recovery(&db, member, &token).is_err());
+        assert!(request_recovery(&mut db, member)?.is_none());
+        listener_started(&mut db, member, 0, None)?;
+        let next = request_recovery(&mut db, member)?.unwrap();
+        assert!(claim_recovery(&db, member, &token).is_err());
+        assert!(listener_started(&mut db, member, 0, Some(&token)).is_err());
+        claim_recovery(&db, member, &next)?;
+        pause_listener(&db, member)?;
+        assert!(listener_started(&mut db, member, 0, Some(&next)).is_err());
+        assert!(listener_paused(&db, member)?);
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_start_cannot_override_a_stop_or_follow_a_rejoin() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch("INSERT INTO rooms VALUES('r')")?;
+        let first = insert_member(&db, "agy:a", "agy", "r", "tester")?;
+        pause_listener(&db, first)?;
+        assert!(listener_started(&mut db, first, 0, None).is_err());
+        let before = pause_count(&db, first)?;
+        pause_listener(&db, first)?;
+        assert!(listener_started(&mut db, first, before, None).is_err());
+        assert!(listener_paused(&db, first)?);
+        let current = pause_count(&db, first)?;
+        listener_started(&mut db, first, current, None)?;
+        assert!(!listener_paused(&db, first)?);
+        execute(&mut db, Some("agy:a"), Command::Leave)?;
+        let next = insert_member(&db, "agy:a", "agy", "r", "tester")?;
+        pause_listener(&db, next)?;
+        assert!(listener_started(&mut db, first, 0, None).is_err());
+        assert!(listener_paused(&db, next)?);
+        Ok(())
+    }
+
     #[test]
     fn deferred_messages_preserve_order_and_ambiguous_delivery_is_never_replayed() -> Result<()> {
         let mut db = Connection::open_in_memory()?;

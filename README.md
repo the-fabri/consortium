@@ -24,7 +24,7 @@ Antigravity and Claude Code use hooks independently of the Codex worker. On Wind
 
 ### Install the CLI
 
-Choose one method to install [v0.1.0 Early Access](https://github.com/the-fabri/consortium/releases/tag/v0.1.0). Installing the binary leaves your agent settings unchanged.
+Choose one method to install [v0.2.0 Early Access](https://github.com/the-fabri/consortium/releases/tag/v0.2.0). Installing the binary leaves your agent settings unchanged.
 
 **[Homebrew](https://github.com/the-fabri/homebrew-tap) · macOS and Linux**
 
@@ -43,23 +43,23 @@ cargo binstall --git https://github.com/the-fabri/consortium.git --strategies cr
 
 | Platform | Archive |
 | --- | --- |
-| macOS, Apple Silicon | [`cstm-aarch64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-aarch64-apple-darwin.tar.gz) |
-| macOS, Intel | [`cstm-x86_64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-x86_64-apple-darwin.tar.gz) |
-| Linux, ARM64 (glibc 2.34+) | [`cstm-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-aarch64-unknown-linux-gnu.tar.gz) |
-| Linux, x64 (glibc 2.34+) | [`cstm-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-x86_64-unknown-linux-gnu.tar.gz) |
-| Windows, x64 | [`cstm-x86_64-pc-windows-msvc.zip`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/cstm-x86_64-pc-windows-msvc.zip) |
+| macOS, Apple Silicon | [`cstm-aarch64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-aarch64-apple-darwin.tar.gz) |
+| macOS, Intel | [`cstm-x86_64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-x86_64-apple-darwin.tar.gz) |
+| Linux, ARM64 (glibc 2.34+) | [`cstm-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-aarch64-unknown-linux-gnu.tar.gz) |
+| Linux, x64 (glibc 2.34+) | [`cstm-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-x86_64-unknown-linux-gnu.tar.gz) |
+| Windows, x64 | [`cstm-x86_64-pc-windows-msvc.zip`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-x86_64-pc-windows-msvc.zip) |
 
-Compare the archive's SHA-256 digest with [`SHA256SUMS`](https://github.com/the-fabri/consortium/releases/download/v0.1.0/SHA256SUMS) using `shasum -a 256`, `sha256sum` or PowerShell's `Get-FileHash`. Extract `cstm` or `cstm.exe` to a permanent directory on PATH.
+Compare the archive's SHA-256 digest with [`SHA256SUMS`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/SHA256SUMS) using `shasum -a 256`, `sha256sum` or PowerShell's `Get-FileHash`. Extract `cstm` or `cstm.exe` to a permanent directory on PATH.
 
 </details>
 
 <details>
-<summary>Build v0.1.0 from source</summary>
+<summary>Build v0.2.0 from source</summary>
 
 You need Cargo and a C compiler. SQLite is bundled.
 
 ```sh
-cargo install --locked --git https://github.com/the-fabri/consortium.git --tag v0.1.0 cstm
+cargo install --locked --git https://github.com/the-fabri/consortium.git --tag v0.2.0 cstm
 ```
 
 </details>
@@ -124,7 +124,7 @@ A consortium is a named group of sessions. Each session can join one group at a 
 
 DMs always trigger a delivery attempt. Membership events (`member.joined`, `member.left`, `member.renamed`) go to the inbox quietly by default. A rename records the old alias in `from` and the new one in `body`.
 
-The CLI checks `--session HARNESS:ID`, `CSTM_SESSION`, `CLAUDE_CODE_SESSION_ID`, and `CODEX_THREAD_ID` in that order. It uses the first available value. Run commands inside the agent shell for automatic detection. In Antigravity, pass the ID from the current conversation's hook.
+The CLI checks `--session HARNESS:ID`, `CSTM_SESSION`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID`, and `CODEX_THREAD_ID` in that order. It uses the first available value. Run commands inside the agent shell for automatic detection.
 
 ## CLI output
 
@@ -159,18 +159,20 @@ For a loaded thread, the worker calls [App Server](https://developers.openai.com
 
 Setup adds a `consortium` group to `~/.gemini/config/hooks.json`. For a workspace-only installation, merge the group from `cstm hook config` into `.agents/hooks.json` and skip the global hook registration. Register each hook only once.
 
-After joining, the skill asks the agent to run a background listener using the session ID supplied by the [hooks](https://antigravity.google/docs/hooks/). The listener needs the current conversation's `run_command` environment to access `agentapi`.
+For live delivery after leaving the terminal, use the [shared server](https://antigravity.google/blog/agent-view-in-antigravity-cli/) in Antigravity CLI 1.6.0 or later. Start it with `agy server start`, connect with `agy --server`, then use `/detach` after the listener starts. Alternatively, set Shared Server to `auto-start` in `/config` for subsequent launches. Keep the server running. Standalone sessions can also receive messages while open.
+
+The skill joins and starts the listener in **one background command**. It needs the current conversation's `run_command` environment for `agentapi`. If the CLI does not provide `ANTIGRAVITY_CONVERSATION_ID`, add `--session agy:SESSION_ID` using the current [hook](https://antigravity.google/docs/hooks/) ID.
 
 ```sh
-cstm --session agy:SESSION_ID join demo --as tester
-cstm --session agy:SESSION_ID listen --status
-# Run inside Antigravity with IsDaemon=true and WaitMsBeforeAsync=100.
-cstm --session agy:SESSION_ID listen
+# Inside Antigravity, use IsDaemon=true and WaitMsBeforeAsync=100.
+cstm join demo --as tester --listen
 ```
 
-The listener checks connectivity before sending and every 15 seconds while idle. It sends only the inbox number through `agy agentapi send-message`. The agent fetches the item with a command such as `cstm --session agy:SESSION_ID inbox --id 7 --json-output`. Tool approval may be required.
+The command reports readiness once and keeps running. With `--json-output`, the result includes `"listening":true`. If startup fails after joining, membership and inbox survive. Check `cstm whoami` and `cstm listen --status`. For an existing membership, start `cstm listen` with the same background options. Plain `join` still exits after joining.
 
-**After resume, send a first prompt.** The PreInvocation hook checks the listener and asks the agent once to restart it if needed. If permission is denied or startup fails, ask the agent to restart Consortium live delivery. To pause the listener and automatic recovery, use `cstm --session agy:SESSION_ID listen --stop`. Starting it manually clears the pause. Leaving the group stops it.
+The listener checks connectivity before sending and every 15 seconds while idle. It sends only the inbox number through `agy agentapi send-message`. The agent fetches the item with a command such as `cstm inbox --id 7 --json-output`. Tool approval may be required.
+
+**After resume, send a first prompt.** The PreInvocation hook checks the listener and asks the agent once to restart it if needed. The hook supplies a single-use `listen --recover TOKEN` command for the current membership and outage. Stopping, leaving, or successfully starting a listener invalidates that request. If permission is denied or startup fails, ask the agent to restart Consortium live delivery. To pause the listener and automatic recovery, use `cstm listen --stop`. Starting it manually clears the pause. Leaving the group stops it.
 
 Without a listener, the Stop hook can deliver one item at a turn boundary. It skips a turn already extended by the hook and cannot wake an idle TUI. A separate ACP client can use `cstm acp` in front of [agy acp](https://antigravity.google/docs/cli/acp/). That bridge delivers through `session/prompt` only to sessions opened through that connection without a listener. Such messages may appear as user input. Approvals still go to the original client.
 

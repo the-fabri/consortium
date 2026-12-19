@@ -379,9 +379,14 @@ pub fn render(command: &Command, v: &Value) -> String {
         Create { .. } => format!("{ok} Created {}", s.accent(&text(&v["created"]))),
         Delete { .. } => format!("{ok} Deleted {}", text(&v["deleted"])),
         Join { .. } => format!(
-            "{ok} Joined {} as @{}",
+            "{ok} Joined {} as @{}{}",
             s.accent(&text(&v["joined"])),
-            text(&v["alias"])
+            text(&v["alias"]),
+            if v["listening"] == true {
+                " · Antigravity listener running"
+            } else {
+                ""
+            }
         ),
         Leave => format!("{ok} Left as @{}", text(&v["left"])),
         Remove { name, .. } => format!("{ok} Removed @{} from {}", text(&v["left"]), clean(name)),

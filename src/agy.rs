@@ -35,18 +35,18 @@ fn recovery(sid: &str, payload: &Value) -> Result<Value> {
     {
         return Ok(json!({}));
     }
-    let db = store::open()?;
+    let mut db = store::open()?;
     let Some(member) = store::membership(&db, sid)? else {
         return Ok(json!({}));
     };
     let Some(_lock) = listener_lock(member)? else {
         return Ok(json!({}));
     };
-    if !store::request_recovery(&db, member)? {
+    let Some(token) = store::request_recovery(&mut db, member)? else {
         return Ok(json!({}));
-    }
+    };
     let guidance = format!(
-        "Consortium live delivery is offline for this membership. For this turn only, unless the user wants it stopped, restore it once via run_command with IsDaemon=true and WaitMsBeforeAsync=100 using exactly `cstm --session {sid} listen`. Respect all approvals. Never retry after denial or failure. Do not wait for the background task to finish or rejoin. Continue the user's task."
+        "Consortium live delivery is offline for this membership. For this turn only, unless the user wants it stopped, restore it once via run_command with IsDaemon=true and WaitMsBeforeAsync=100 using exactly `cstm --session {sid} listen --recover {token}`. Never omit --recover or substitute a manual start. Respect all approvals. Never retry after denial or failure. Do not wait for the background task to finish or rejoin. Continue the user's task."
     );
     Ok(json!({"injectSteps":[{"systemMessage":{"systemMessage":guidance}}]}))
 }
@@ -73,7 +73,7 @@ pub fn hook(action: Hook) -> Result<Value> {
     }
     if matches!(action, Hook::Start) {
         return Ok(
-            json!({"injectSteps":[{"systemMessage":{"systemMessage":format!("For Consortium commands in this session use cstm --session {sid}. After joining, follow the consortium skill for live notifications. On resume, respect the listener's pause state and any prior denial.")}}]}),
+            json!({"injectSteps":[{"systemMessage":{"systemMessage":format!("Consortium session: {sid}. Use automatic detection when ANTIGRAVITY_CONVERSATION_ID matches this conversation. Otherwise use cstm --session {sid}. Follow the consortium skill to join with live notifications. On resume, respect the listener's pause state and any prior denial.")}}]}),
         );
     }
     if payload["continuationActive"] == true || payload["continuation_active"] == true {
@@ -167,17 +167,63 @@ async fn check_connection(id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn listen(session: Option<&str>, status: bool, stop: bool) -> Result<Value> {
+fn conversation(session: Option<&str>) -> Result<(&str, &str)> {
     let sid =
         session.context("supply --session agy:ID from this conversation's SessionStart hook")?;
     let id = sid
         .strip_prefix("agy:")
-        .context("listen requires --session agy:ID")?;
+        .context("live delivery requires an Antigravity session (agy:ID)")?;
     store::validate(id)?;
     ensure!(!id.starts_with('-'), "invalid Antigravity conversation ID");
+    Ok((sid, id))
+}
+
+pub async fn join_and_listen(
+    session: Option<&str>,
+    name: &str,
+    alias: &str,
+    ready: impl FnOnce(Value) -> Result<()>,
+) -> Result<()> {
+    let (sid, id) = conversation(session)?;
     let mut db = store::open()?;
-    let member =
-        store::membership(&db, sid)?.context("join a consortium before starting a listener")?;
+    // Commit before contacting the harness. Keep this exact membership even if
+    // the conversation leaves and rejoins while agentapi is responding.
+    let tx = db.transaction()?;
+    let member = store::insert_member(&tx, sid, "agy", name, alias)?;
+    tx.commit()?;
+    let _lock = start(&mut db, id, member, 0, None)
+        .await
+        .context("joined, but live delivery did not start; check whoami and listen --status")?;
+    ready(json!({"joined":name,"alias":alias,"listening":true}))?;
+    serve(db, sid, id, member).await
+}
+
+async fn start(
+    db: &mut rusqlite::Connection,
+    id: &str,
+    member: i64,
+    previous: i64,
+    recovery: Option<&str>,
+) -> Result<File> {
+    if let Some(token) = recovery {
+        store::claim_recovery(db, member, token)?;
+    }
+    check_connection(id).await?;
+    let lock = listener_lock(member)?.context("listener already running for this membership")?;
+    store::listener_started(db, member, previous, recovery)?;
+    Ok(lock)
+}
+
+pub async fn listen(
+    session: Option<&str>,
+    status: bool,
+    stop: bool,
+    recovery: Option<&str>,
+) -> Result<Value> {
+    let (sid, id) = conversation(session)?;
+    let mut db = store::open()?;
+    let (member, previous) =
+        store::listener_state(&db, sid)?.context("join a consortium before starting a listener")?;
     if stop {
         store::pause_listener(&db, member)?;
         // Let an in-flight delivery finish without killing the worker.
@@ -194,9 +240,12 @@ pub async fn listen(session: Option<&str>, status: bool, stop: bool) -> Result<V
         );
     }
 
-    check_connection(id).await?;
-    let _lock = listener_lock(member)?.context("listener already running for this membership")?;
-    store::listener_started(&db, member)?;
+    let _lock = start(&mut db, id, member, previous, recovery).await?;
+    serve(db, sid, id, member).await?;
+    Ok(json!({"listening":false}))
+}
+
+async fn serve(mut db: rusqlite::Connection, sid: &str, id: &str, member: i64) -> Result<()> {
     // An IsDaemon command can outlive the host. Release its lock even when
     // there is no traffic, and recheck before every send to keep offline DMs.
     let mut last_check = tokio::time::Instant::now();
@@ -223,7 +272,7 @@ pub async fn listen(session: Option<&str>, status: bool, stop: bool) -> Result<V
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
-    Ok(json!({"listening":false}))
+    Ok(())
 }
 
 async fn line(out: &mut (impl AsyncWriteExt + Unpin), s: &str) -> Result<()> {
