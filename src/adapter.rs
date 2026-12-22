@@ -1,4 +1,7 @@
-use crate::store::{self, Job, Outcome};
+use crate::{
+    delivery::{Job, Outcome},
+    store,
+};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};

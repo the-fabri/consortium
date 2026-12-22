@@ -125,6 +125,74 @@ fn pair() -> (Device, Device, Server) {
     (host, client, server)
 }
 
+#[tokio::test]
+async fn daemon_does_not_acknowledge_stop_while_a_sync_can_still_write() {
+    use axum::{Json, Router, routing::post};
+    use std::{sync::Arc, time::Duration};
+    use tokio::{
+        net::TcpListener,
+        sync::Notify,
+        time::{sleep, timeout},
+    };
+    let (_host, client, _server) = pair();
+    let sid = "agy:one";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v2/link", listener.local_addr().unwrap());
+    client
+        .db()
+        .execute("UPDATE links SET endpoint=?", [endpoint])
+        .unwrap();
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let handler = {
+        let arrived = arrived.clone();
+        let release = release.clone();
+        move |Json(req): Json<Value>| async move {
+            arrived.notify_one();
+            release.notified().await;
+            Json(
+                json!({"entries":[{"active":true,"handle":req["entries"][0]["handle"],
+                "message":{"id":uuid::Uuid::new_v4(),"from":"alice","to":"bob","kind":"dm","body":"late","created":1}}]}),
+            )
+        }
+    };
+    let stub = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/v2/link", post(handler)))
+            .await
+            .unwrap();
+    });
+    let spawn = |action: &str| {
+        tokio::process::Command::from(client.command(sid))
+            .args(["daemon", action])
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    timeout(Duration::from_secs(8), async {
+        let mut worker = spawn("run");
+        arrived.notified().await;
+        let mut stop = spawn("stop");
+        sleep(Duration::from_millis(400)).await;
+        assert!(stop.try_wait().unwrap().is_none());
+        assert_eq!(client.ok(sid, &["daemon", "status"])["running"], true);
+        release.notify_one();
+        assert!(stop.wait().await.unwrap().success());
+        assert!(worker.wait().await.unwrap().success());
+        assert_eq!(client.ok(sid, &["daemon", "status"])["running"], false);
+        assert_eq!(
+            client
+                .db()
+                .query_row("SELECT count(*) FROM inbound", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    })
+    .await
+    .unwrap();
+    stub.abort();
+}
+
 #[test]
 fn account_connection_is_scoped_but_sessions_join_independently() {
     let (h, c, server) = pair();

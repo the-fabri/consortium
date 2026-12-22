@@ -4,6 +4,7 @@ mod agy;
 mod claude;
 mod codex;
 mod daemon;
+mod delivery;
 mod mcp;
 mod message;
 mod output;

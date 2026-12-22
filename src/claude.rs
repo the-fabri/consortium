@@ -1,6 +1,6 @@
 //! Claude Code starts a one-shot background hook at session start and each Stop.
 //! Exit 2 wakes the model with stderr as a system reminder. Never put peer text there.
-use crate::store::{self, Outcome};
+use crate::{delivery::Outcome, store};
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};

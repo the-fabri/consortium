@@ -356,6 +356,61 @@ fn agy_join_uses_current_conversation_and_preserves_membership_on_startup_failur
 
 #[test]
 #[cfg(unix)]
+fn acp_preserves_session_updates_and_never_retries_after_progress() {
+    use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+    let dir = tempfile::tempdir().unwrap();
+    let agy = dir.path().join("agy");
+    fs::write(&agy,r#"#!/bin/sh
+set -eu
+test "$1" = acp
+IFS= read -r open
+echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"target"}}'
+IFS= read -r prompt
+key=$(printf '%s' "$prompt" | /usr/bin/sed -n 's/.*"id":"\(cstm-[0-9a-f-]*\)".*/\1/p')
+test -n "$key"
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"target","update":{"sessionUpdate":"agent_message_chunk"}}}'
+printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32602,"message":"late error"}}\n' "$key"
+"#).unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let sender = |args: &[&str]| run(&dir, "mock:source", args);
+    sender(&["create", "room"]);
+    sender(&["join", "room", "--as", "source"]);
+    run(&dir, "agy:target", &["join", "room", "--as", "target"]);
+    sender(&["send", "target", "hello"]);
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_cstm"))
+        .env("CSTM_HOME", dir.path().join("state"))
+        .env("PATH", dir.path())
+        .arg("acp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = bridge.stdin.take().unwrap();
+    writeln!(
+        input,
+        "{}",
+        serde_json::json!({"jsonrpc":"2.0","method":"session/new","id":1})
+    )
+    .unwrap();
+    for _ in 0..150 {
+        if bridge.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    if bridge.try_wait().unwrap().is_none() {
+        bridge.kill().unwrap();
+    }
+    let output = bridge.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let lines = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(lines.lines().count(), 2);
+    assert!(lines.contains("session/update"));
+    assert_eq!(sender(&["history", "target"])[0]["state"], "unknown");
+}
+
+#[test]
+#[cfg(unix)]
 fn agy_join_reports_readiness_before_exit_and_delivers_to_its_membership() {
     use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
     let dir = tempfile::tempdir().unwrap();

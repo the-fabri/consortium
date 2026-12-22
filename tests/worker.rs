@@ -16,6 +16,17 @@ use tokio_tungstenite::{
 
 #[tokio::test]
 async fn local_worker_checks_identity_and_sends_authenticated_tool_output() {
+    deliver(None).await;
+}
+
+#[tokio::test]
+async fn progress_before_an_error_prevents_another_turn() {
+    deliver(Some((-32603, true, "unknown"))).await;
+    deliver(Some((-32602, true, "unknown"))).await;
+    deliver(Some((-32602, false, "pending"))).await;
+}
+
+async fn deliver(failure: Option<(i32, bool, &str)>) {
     let home = tempfile::tempdir().unwrap();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", server.local_addr().unwrap());
@@ -41,17 +52,35 @@ async fn local_worker_checks_identity_and_sends_authenticated_tool_output() {
     run(sender, &["join", "demo", "--as", "sender"]);
     run(target, &["join", "demo", "--as", "target"]);
     run(sender, &["send", "target", "review this"]);
-    let mut child = tokio::process::Command::from(command(target))
-        .args(["daemon", "run"])
-        .stdout(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let start = || {
+        tokio::process::Command::from(command(target))
+            .args(["daemon", "run"])
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
 
     timeout(Duration::from_secs(10), async {
+        if failure.is_none() {
+            // Stop while the WebSocket handshake is waiting. No turn could
+            // have begun. Immediate restart must still deliver this job.
+            let mut child = start();
+            let (_blocked, _) = server.accept().await.unwrap();
+            assert_eq!(run(target, &["inbox"])[0]["state"], "sending");
+            assert_eq!(run(target, &["daemon", "stop"])["running"], false);
+            assert_eq!(run(target, &["inbox"])[0]["state"], "pending");
+            assert!(child.wait().await.unwrap().success());
+            rusqlite::Connection::open(home.path().join("state/state.sqlite"))
+                .unwrap()
+                .execute("UPDATE messages SET due=0", [])
+                .unwrap();
+        }
+        let mut child = start();
         let (socket, _) = server.accept().await.unwrap();
         let mut ws = accept_hdr_async(socket, check_auth).await.unwrap();
         let mut methods = Vec::new();
+        let mut stop = None;
         while let Some(Ok(Message::Text(text))) = ws.next().await {
             let data: Value = serde_json::from_str(&text).unwrap();
             let method = data["method"].as_str().unwrap();
@@ -73,6 +102,34 @@ async fn local_worker_checks_identity_and_sends_authenticated_tool_output() {
                             .unwrap()
                             .contains("review this")
                     );
+                    if let Some((code, progress, _)) = failure {
+                        if progress {
+                            ws.send(Message::text(
+                                json!({"method":"turn/started","params":{"threadId":"abc"}})
+                                    .to_string(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        ws.send(Message::text(
+                            json!({"id":data["id"],"error":{"code":code,"message":"fixture"}})
+                                .to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    // Stop after the write. The worker must still record a
+                    // delayed acceptance before the stop command succeeds.
+                    let mut stopping = tokio::process::Command::from(command(target))
+                        .args(["daemon", "stop"])
+                        .stdout(std::process::Stdio::null())
+                        .kill_on_drop(true)
+                        .spawn()
+                        .unwrap();
+                    sleep(Duration::from_millis(300)).await;
+                    assert!(stopping.try_wait().unwrap().is_none());
+                    stop = Some(stopping);
                     json!({"turn":{"id":"accepted"}})
                 }
                 _ => panic!("unexpected method: {method}"),
@@ -90,11 +147,19 @@ async fn local_worker_checks_identity_and_sends_authenticated_tool_output() {
             methods,
             ["initialize", "initialized", "thread/read", "turn/start"]
         );
-        while run(target, &["inbox"])[0]["state"] != "submitted" {
+        while run(target, &["inbox"])[0]["state"] == "sending" {
             sleep(Duration::from_millis(30)).await;
         }
-        assert_eq!(run(target, &["daemon", "status"])["running"], true);
-        assert_eq!(run(target, &["daemon", "stop"])["running"], false);
+        assert_eq!(
+            run(target, &["inbox"])[0]["state"],
+            failure.map_or("submitted", |f| f.2)
+        );
+        if let Some(mut stopping) = stop {
+            assert!(stopping.wait().await.unwrap().success());
+        } else {
+            assert_eq!(run(target, &["daemon", "status"])["running"], true);
+            assert_eq!(run(target, &["daemon", "stop"])["running"], false);
+        }
         assert!(child.wait().await.unwrap().success());
         assert_eq!(run(target, &["daemon", "status"])["running"], false);
     })

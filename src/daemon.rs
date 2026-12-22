@@ -63,20 +63,22 @@ pub async fn manage(action: Service) -> Result<Value> {
             sync_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut syncing = HashSet::new();
             let mut transfers = tokio::task::JoinSet::new();
+            let (stop, stopping) = tokio::sync::watch::channel(false);
             let shutdown = platform::shutdown(&dir);
             tokio::pin!(shutdown);
-            loop {
+            let control = loop {
                 tokio::select! {
                     // Set up worker control before claiming any queued deliveries.
                     biased;
-                    result = &mut shutdown => { result?; break; }
+                    result = &mut shutdown => break result?,
                     _ = sync_timer.tick() => {
                         for name in crate::remote::links(&db)? {
                             if syncing.insert(name.clone()) {
+                                let stopping = stopping.clone();
                                 transfers.spawn_blocking(move || {
                                     // Keep transient outages local to this connection.
                                     // The operator can inspect errors with cstm sync.
-                                    let _ = crate::remote::sync(&name);
+                                    let _ = crate::remote::sync_until(&name,||*stopping.borrow());
                                     name
                                 });
                             }
@@ -87,7 +89,8 @@ pub async fn manage(action: Service) -> Result<Value> {
                     }
                     _ = timer.tick(), if jobs.len() < 8 => {
                         if let Some(job) = store::claim(&mut db, "codex", None)? {
-                            jobs.spawn(async move { (job.row_id, codex::deliver(&job).await) });
+                            let stopping = stopping.clone();
+                            jobs.spawn(async move { (job.row_id, codex::deliver(&job,stopping).await) });
                         }
                     }
                     Some(done) = jobs.join_next() => {
@@ -95,7 +98,18 @@ pub async fn manage(action: Service) -> Result<Value> {
                         store::finish(&db, id, status)?;
                     }
                 }
+            };
+            stop.send_replace(true);
+            // Both readiness and the daemon lock outlive all writes. Blocking
+            // HTTP calls cannot be cancelled by dropping their JoinSet.
+            while let Some(done) = jobs.join_next().await {
+                let (id, status) = done?;
+                store::finish(&db, id, status)?;
             }
+            while let Some(done) = transfers.join_next().await {
+                done?;
+            }
+            control.finish(lock)?;
             Ok(json!({"running":false}))
         }
     }

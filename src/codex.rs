@@ -1,4 +1,4 @@
-use crate::store::{Job, Outcome};
+use crate::delivery::{Job, Outcome};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -129,16 +129,25 @@ pub async fn probe() -> Result<()> {
     Ok(())
 }
 
-async fn rpc(ws: &mut Socket, id: u32, method: &str, params: Value) -> Result<Value> {
+async fn rpc(ws: &mut Socket, id: u32, method: &str, params: Value) -> Result<(Value, bool)> {
     ws.send(Message::text(
         json!({"id":id,"method":method,"params":params}).to_string(),
     ))
     .await?;
+    let mut progressed = false;
     while let Some(msg) = ws.next().await {
         if let Message::Text(data) = msg? {
             let v: Value = serde_json::from_str(&data)?;
             if v["id"] == id && v.get("method").is_none() {
-                return Ok(v);
+                return Ok((v, progressed));
+            }
+            if matches!(
+                v["method"].as_str(),
+                Some("turn/started" | "item/started" | "turn/completed")
+            ) && (v["params"]["threadId"].is_null()
+                || v["params"]["threadId"] == params["threadId"])
+            {
+                progressed = true;
             }
         }
     }
@@ -146,7 +155,7 @@ async fn rpc(ws: &mut Socket, id: u32, method: &str, params: Value) -> Result<Va
 }
 async fn prepare(job: &Job) -> Result<Socket> {
     let mut ws = connect().await?;
-    let init = rpc(
+    let (init, _) = rpc(
         &mut ws,
         1,
         "initialize",
@@ -156,7 +165,7 @@ async fn prepare(job: &Job) -> Result<Socket> {
     ensure!(init.get("result").is_some(), "initialize rejected");
     ws.send(Message::text(r#"{"method":"initialized"}"#))
         .await?;
-    let read = rpc(&mut ws, 2, "thread/read", json!({"threadId":job.native})).await?;
+    let (read, _) = rpc(&mut ws, 2, "thread/read", json!({"threadId":job.native})).await?;
     let thread = &read["result"]["thread"];
     ensure!(thread["id"] == job.native, "thread unavailable");
     ensure!(
@@ -176,14 +185,24 @@ fn tool_output(job: &Job) -> Value {
     })
 }
 
-pub async fn deliver(job: &Job) -> Outcome {
+pub async fn deliver(job: &Job, mut stopping: tokio::sync::watch::Receiver<bool>) -> Outcome {
     let limit = Duration::from_secs(10);
-    let Ok(Ok(mut ws)) = timeout(limit, prepare(job)).await else {
+    let prepared = tokio::select! {
+        biased;
+        _ = stopping.changed() => return Outcome::Retry,
+        result = timeout(limit,prepare(job)) => result,
+    };
+    let Ok(Ok(mut ws)) = prepared else {
         return Outcome::Retry;
     };
+    if *stopping.borrow() {
+        return Outcome::Retry;
+    }
+    // After starting the write, drain the response even during shutdown.
     match timeout(limit, rpc(&mut ws, 3, "turn/start", tool_output(job))).await {
-        Ok(Ok(v)) if v.get("error").is_some() => Outcome::Retry,
-        Ok(Ok(v)) if v["result"]["turn"]["id"].is_string() => Outcome::Submitted,
+        Ok(Ok((v, progressed))) => {
+            Outcome::rpc(&v, progressed, v["result"]["turn"]["id"].is_string())
+        }
         _ => Outcome::Unknown,
     }
 }

@@ -142,6 +142,10 @@ pub fn sync(name: &str) -> Result<Value> {
     transfer(name, true, || false)
 }
 
+pub(crate) fn sync_until(name: &str, stopping: impl Fn() -> bool) -> Result<Value> {
+    transfer(name, false, stopping)
+}
+
 struct Binding {
     member: i64,
     handle: String,

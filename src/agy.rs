@@ -1,6 +1,7 @@
 use crate::{
     Hook,
-    store::{self, Outcome},
+    delivery::{Job, Outcome},
+    store,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -105,7 +106,7 @@ fn listener_lock(member: i64) -> Result<Option<File>> {
     }
 }
 
-fn fallback(db: &mut rusqlite::Connection, sid: &str) -> Result<Option<store::Job>> {
+fn fallback(db: &mut rusqlite::Connection, sid: &str) -> Result<Option<Job>> {
     let Some(member) = store::membership(db, sid)? else {
         return Ok(None);
     };
@@ -121,7 +122,7 @@ fn agentapi() -> Command {
     cmd
 }
 
-async fn notify(job: &store::Job) -> Outcome {
+async fn notify(job: &Job) -> Outcome {
     // agentapi records notifications as SYSTEM_MESSAGE. Keep peer-supplied
     // content out of that channel and out of the process argument list.
     let notice = format!(
@@ -280,6 +281,27 @@ async fn line(out: &mut (impl AsyncWriteExt + Unpin), s: &str) -> Result<()> {
     Ok(())
 }
 
+struct Prompt {
+    row_id: i64,
+    session: String,
+    progressed: bool,
+}
+
+// A read on Tokio's stdin uses the blocking pool. Runtime shutdown would
+// then wait for input from the editor after the agent has already exited.
+fn editor_requests() -> tokio::sync::mpsc::Receiver<std::io::Result<String>> {
+    use std::io::BufRead;
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 // Preserve editor requests, notifications and user permission decisions verbatim.
 // Only sessions opened through this transport may receive injected prompts.
 pub async fn bridge() -> Result<()> {
@@ -292,16 +314,16 @@ pub async fn bridge() -> Result<()> {
         .spawn()?;
     let mut agent = child.stdin.take().unwrap();
     let mut responses = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut requests = BufReader::new(io::stdin()).lines();
+    let mut requests = editor_requests();
     let mut editor = io::stdout();
     let mut sessions = HashSet::<String>::new();
     let mut opening = HashMap::new();
-    let mut outstanding = HashMap::<String, (i64, String)>::new();
+    let mut outstanding = HashMap::<String, Prompt>::new();
     let mut timer = tokio::time::interval(Duration::from_millis(500));
     loop {
         tokio::select! {
-            req=requests.next_line()=>{
-                let Some(s)=req? else{break};
+            req=requests.recv()=>{
+                let Some(s)=req.transpose()? else{break};
                 let v:Value=serde_json::from_str(&s)?;
                 let sid=v["params"]["sessionId"].as_str();
                 match v["method"].as_str(){
@@ -316,10 +338,17 @@ pub async fn bridge() -> Result<()> {
             resp=responses.next_line()=>{
                 let Some(s)=resp? else{break};
                 let v:Value=serde_json::from_str(&s)?;
+                if matches!(v["method"].as_str(),Some("session/update"|"session/request_permission")){
+                    for prompt in outstanding.values_mut(){
+                        if v["params"]["sessionId"]==prompt.session {
+                            prompt.progressed=true;
+                        }
+                    }
+                }
                 if v.get("method").is_none(){
-                    if let Some((job,_))=v["id"].as_str().and_then(|k|outstanding.remove(k)){
-                        let outcome=if v.get("error").is_some(){Outcome::Retry}else if v.get("result").is_some(){Outcome::Submitted}else{Outcome::Unknown};
-                        store::finish(&db,job,outcome)?;
+                    if let Some(prompt)=v["id"].as_str().and_then(|k|outstanding.remove(k)){
+                        let outcome=Outcome::rpc(&v,prompt.progressed,v["result"]["stopReason"].is_string());
+                        store::finish(&db,prompt.row_id,outcome)?;
                         continue
                     }
                     if let Some(fallback)=opening.remove(&v["id"].to_string())
@@ -332,19 +361,19 @@ pub async fn bridge() -> Result<()> {
             }
             _=timer.tick()=>{
                 for sid in &sessions{
-                    if outstanding.values().any(|(_,id)|id==sid){continue}
+                    if outstanding.values().any(|p|&p.session==sid){continue}
                     if let Some(job)=fallback(&mut db,&format!("agy:{sid}"))?{
-                        let id=format!("cstm-{}-{}",std::process::id(),job.row_id);
+                        let id=format!("cstm-{}",uuid::Uuid::new_v4());
                         let msg=json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":job.text}]}});
                         line(&mut agent,&msg.to_string()).await?;
-                        outstanding.insert(id,(job.row_id,sid.clone()));
+                        outstanding.insert(id,Prompt{row_id:job.row_id,session:sid.clone(),progressed:false});
                     }
                 }
             }
         }
     }
-    for (id, _) in outstanding.values() {
-        store::finish(&db, *id, Outcome::Unknown)?;
+    for prompt in outstanding.values() {
+        store::finish(&db, prompt.row_id, Outcome::Unknown)?;
     }
     drop(agent);
     if tokio::time::timeout(Duration::from_secs(2), child.wait())

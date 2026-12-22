@@ -128,7 +128,17 @@ fn clear_stop(path: &Path) -> io::Result<()> {
     }
 }
 
-pub async fn shutdown(dir: &Path) -> Result<()> {
+pub struct Shutdown(fs::File);
+
+impl Shutdown {
+    pub fn finish(self, lock: fs::File) -> Result<()> {
+        drop(lock);
+        drop(self.0);
+        Ok(())
+    }
+}
+
+pub async fn shutdown(dir: &Path) -> Result<Shutdown> {
     let stop = dir.join("daemon.stop");
     clear_stop(&stop)?;
     let ready = fs::File::create(dir.join("daemon.ready"))?;
@@ -140,13 +150,14 @@ pub async fn shutdown(dir: &Path) -> Result<()> {
         }
     }
     clear_stop(&stop)?;
-    Ok(())
+    Ok(Shutdown(ready))
 }
 
 pub async fn stop(dir: &Path) -> Result<()> {
     ensure!(running(dir).await?, "daemon is not running");
     fs::write(dir.join("daemon.stop"), [])?;
-    for _ in 0..60 {
+    // Allow an in-flight network request to reach its ten second timeout.
+    for _ in 0..400 {
         sleep(Duration::from_millis(50)).await;
         if !running(dir).await? {
             return Ok(());

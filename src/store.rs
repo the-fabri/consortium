@@ -2,7 +2,9 @@ mod schema;
 pub(crate) use schema::initialize;
 
 use super::{
-    Command, Event, Preference, home,
+    Command, Event, Preference,
+    delivery::{Job, Outcome},
+    home,
     message::{PAGE_SIZE, Page},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -313,18 +315,6 @@ pub(crate) fn execute_in(
     Ok(value)
 }
 
-pub struct Job {
-    // id is visible to the recipient. row_id is only for local queue updates.
-    pub row_id: i64,
-    pub id: Uuid,
-    pub native: String,
-    pub text: String,
-}
-pub enum Outcome {
-    Submitted,
-    Retry,
-    Unknown,
-}
 pub fn membership(db: &Connection, session: &str) -> Result<Option<i64>> {
     Ok(db
         .query_row(

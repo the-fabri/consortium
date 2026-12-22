@@ -67,7 +67,13 @@ pub async fn stop(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn shutdown(dir: &Path) -> Result<()> {
+pub struct Shutdown {
+    listener: UnixListener,
+    path: PathBuf,
+    client: Option<UnixStream>,
+}
+
+pub async fn shutdown(dir: &Path) -> Result<Shutdown> {
     let path = dir.join("control.sock");
     if path.exists() {
         fs::remove_file(&path)?;
@@ -75,7 +81,7 @@ pub async fn shutdown(dir: &Path) -> Result<()> {
     let listener = UnixListener::bind(&path)?;
     let mut term = signal(SignalKind::terminate())?;
     // Keep the stop connection open until the socket is gone.
-    let _client = loop {
+    let client = loop {
         tokio::select! {
             _ = term.recv() => break None,
             _ = tokio::signal::ctrl_c() => break None,
@@ -87,10 +93,23 @@ pub async fn shutdown(dir: &Path) -> Result<()> {
             }
         }
     };
-    drop(listener);
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => bail!(e),
+    Ok(Shutdown {
+        listener,
+        path,
+        client,
+    })
+}
+
+impl Shutdown {
+    pub fn finish(self, lock: fs::File) -> Result<()> {
+        drop(self.listener);
+        if let Err(e) = fs::remove_file(self.path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            bail!(e);
+        }
+        drop(lock);
+        drop(self.client);
+        Ok(())
     }
 }
