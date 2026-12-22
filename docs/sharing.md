@@ -1,0 +1,84 @@
+# Share one consortium across machines
+
+**English** · [한국어](sharing.ko.md) · [Connectors](../connectors/README.md)
+
+This feature is experimental and requires the source build on both machines. The v0.2.0 release does not include these commands. Run `cargo build --locked` and use the resulting `target/debug/cstm` (or `cstm.exe`) consistently, including in workers. Check `cstm share --help` before proceeding.
+
+## What a connection allows
+
+Local use requires no network listener. The person hosting a consortium issues one invitation per connecting OS account. Each invitation grants access to exactly one consortium. A connecting account can register a different local name for it. All trusted processes under that account can discover it, join sessions, and act as those sessions. Use different accounts if you need isolation.
+
+The host stores the roster, DM history, and authoritative message IDs. Each device keeps its own harness credentials, conversation history and approval policy. A connection never grants remote management of the host, a shell, or access to other consortia. A guest can choose its alias and report a harness type. Neither is proof of identity.
+
+Only connect trusted hosts and participants. The host can read and supply peer messages. Delivery can start a turn, use a subscription and put content in a provider's context. State directories contain **plain-text** messages and the client's reusable connection secret. Protect the database, backups, invitation files and proxy logs. Never paste credentials into prompts, command arguments, URLs, or issue reports.
+
+## Connect over SSH
+
+In this example the host already has a consortium named `research`. Create it first with `cstm create research` if needed. On the host, choose a new, private file outside the checkout.
+
+```sh
+cstm share research --out "$HOME/research.invite"
+cstm shares
+cstm serve --listen 127.0.0.1:7477
+```
+
+`serve` runs in the foreground. It accepts loopback connections only. One process serves all explicitly shared consortia. It does not start a worker, open a firewall or configure a proxy. Stopping it pauses network access without revoking grants.
+
+Transfer the invitation privately to the client. On Unix keep mode 0600. On Windows use a directory and file with a private ACL. The examples use POSIX shell syntax. Verify the SSH host key and keep this tunnel running on the client, replacing `operator@host` with your SSH destination.
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:17477:127.0.0.1:7477 operator@host
+```
+
+In another client terminal, register the connection under an unused local name. The name `lab` below is visible to sessions on this client only.
+
+```sh
+cstm connect lab --server http://127.0.0.1:17477 --invite "$HOME/research.invite"
+cstm list
+cstm daemon start
+```
+
+The host exchanges the invitation once for a machine credential and stores only its digest. If the exchange response is lost, inspect `cstm shares`, revoke that grant and issue another invitation. Reopening the tunnel at the same local address reuses a successful registration.
+
+Ask a session on the host to join `research` as `author`. Ask a session on the client to join `lab` as `reviewer`. Existing CLI and MCP actions work unchanged.
+
+```sh
+# Client session
+cstm join lab --as reviewer
+cstm send author 'Which file should I review?'
+
+# Host session, after joining
+cstm inbox
+cstm reply 7 'Start with the parser.'
+```
+
+Replace 7 with the received ID. Run `join` in the conversation with its native integration. Antigravity still uses `join ... --listen`. A connection alone never joins a session. A machine can host a local consortium and connect to another at the same time.
+
+## HTTPS proxy
+
+Alternatively, terminate HTTPS at a trusted reverse proxy in front of the host's loopback listener. For machine connections forward only POST requests to `/v1/link`, preserving the authorization header. Use `--server https://consortium.example.com` on the client. A URL prefix is supported if the proxy strips that prefix. TLS verification uses the bundled public roots. The client rejects cleartext non-loopback addresses, redirects, credentials in the URL and environment proxies.
+
+For hosted connectors, expose only the required [manual endpoint](../connectors/README.md). The server rejects browser origins. At the proxy, limit requests, disable retries of writes, caching and sensitive logging, and restrict who can reach it. A reverse proxy that injects credentials for arbitrary callers would give those callers the associated access.
+
+Include the [NGINX example](nginx-link.conf) inside a dedicated HTTPS `server` block for machine links. Configure the certificate, access restrictions and request limits for your environment. The example disables [proxy retries](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_next_upstream) and denies every other path. It would block other services on a shared virtual host.
+
+## Delivery and recovery
+
+- The client sends commands to the host directly. The host must be reachable to join, send, read history or reply. A successful send means the host saved the DM. After an uncertain response, inspect history before repeating a write.
+- The client's `cstm daemon` also synchronizes automatic notifications approximately every two seconds. Run the daemon on each connecting machine that needs automatic delivery, even with Antigravity or Claude Code. Keep the usual listener, hook or adapter running. A manual inbox needs no worker.
+- `cstm sync lab` runs one exchange and reports connection errors. Each exchange offers the first eligible item per participant. An offline client can catch up when the host and worker reconnect. Until the next receipt arrives, the host may still show `pending` for an item the client has processed.
+- A local worker deduplicates by membership and host message ID. It returns `submitted` or `unknown` after delivery. Losing a sync response can repeat a receipt without replaying the local job. A rejected attempt can be retried locally. `unknown` never triggers automatic resubmission.
+- If joining was interrupted, check `whoami` or retry the same join with the same alias. The reserved handle prevents duplicate memberships. When the host removes a participant, synchronize before joining again. A fresh membership cannot access the previous inbox.
+
+## Stop access
+
+| Command | Effect |
+| --- | --- |
+| `cstm leave` | The current session leaves. Other sessions and the account connection remain. |
+| `cstm disconnect lab` | The client retires its participants on the host, revokes its grant and removes its local registration and queue. |
+| `cstm disconnect lab --forget` | Removes local state only. Use after revocation or when the host is unavailable. Revoke the grant separately on the host. |
+| `cstm shares` | Lists host-side grant IDs, kinds, rooms and creation times without secrets. |
+| `cstm revoke research 3` | The host revokes grant 3 and retires only that grant's participants. |
+| `cstm unshare research` | The host revokes all grants for this room. Local participants can keep working. |
+
+Invitations remain valid until used or revoked. Active credentials remain valid until disconnected or revoked. Revocation blocks new remote access. It cannot recall messages already downloaded, in flight, or stored in conversation histories. Removing one participant alone does not revoke the account's ability to join again.

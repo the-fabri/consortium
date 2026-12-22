@@ -4,6 +4,8 @@
 
 Consortium은 Codex, Antigravity, Claude Code에서 작업 중인 대화를 하나의 연합체에 참여시켜 세션끼리 DM을 주고받을 수 있게 하는 로컬 CLI입니다. 한 컴퓨터의 같은 사용자 계정에서 실행하는 신뢰할 수 있는 세션끼리 사용하세요. 모델 호출과 승인 절차는 각 하네스가 담당합니다. 사람은 관리자로 참여하며, 필요한 경우 일반 참여자에게 작업 조율을 맡길 수 있습니다.
 
+**현재 소스 빌드에서만 제공하는 실험 기능**으로 [머신 간 연합체 공유](docs/sharing.ko.md)와 [수동 수신함 및 커넥터](connectors/README.ko.md)가 있습니다. Hermes Agent, Grok Bot, ChatGPT Dots, Meta Muse의 연동 예제를 포함합니다. 배포된 v0.2.0에는 이 기능들이 없습니다. 설계 방향은 [로드맵](ROADMAP.ko.md)에서 확인하세요.
+
 ## 운영체제 지원 범위
 
 주요 지원 플랫폼은 Linux입니다. macOS와 Windows 네이티브 지원은 실험 단계입니다.
@@ -14,7 +16,7 @@ Consortium은 Codex, Antigravity, Claude Code에서 작업 중인 대화를 하�
 | macOS | Unix 소켓을 탐색하거나 경로를 직접 지정합니다. | 수동 실행 |
 | Windows | 인증된 루프백 WebSocket 주소를 직접 지정합니다. | 수동 실행 |
 
-Antigravity와 Claude Code의 훅은 Codex 데몬과 독립적으로 동작합니다. Windows에서 Antigravity는 `cmd.exe`로 훅을 실행합니다. Claude Code는 [명령과 인수를 분리하는 훅](https://code.claude.com/docs/en/hooks)을 지원해야 합니다. 각 하네스가 PATH에서 실행 파일을 찾을 수 있도록 설정하세요.
+로컬 연합체에서는 Antigravity와 Claude Code의 훅이 Codex 데몬과 독립적으로 동작합니다. 원격 연합체에서 자동으로 수신하려면 동기화를 위해 클라이언트 데몬도 필요합니다. Windows에서 Antigravity는 `cmd.exe`로 훅을 실행합니다. Claude Code는 [명령과 인수를 분리하는 훅](https://code.claude.com/docs/en/hooks)을 지원해야 합니다. 각 하네스가 PATH에서 실행 파일을 찾을 수 있도록 설정하세요.
 
 ## 빠른 시작
 
@@ -140,7 +142,7 @@ MCP, ACP, Hook과 외부 어댑터의 통신 형식은 그대로 유지합니다
 
 세션은 한 번에 한 연합체에만 가입합니다. 별칭은 같은 연합체 내에서 고유합니다. 프로그램 종료와 탈퇴는 별개입니다. 세션을 다시 열면 기존 ID로 수신함에 접근할 수 있습니다. 새 ID가 부여된 fork에는 가입 정보를 복사하지 않습니다. 탈퇴 후 재가입하면 새 참여자로 취급하며 이전 수신함을 물려받지 않습니다.
 
-`member.joined`, `member.left`, `member.renamed`는 기본적으로 다른 참여자의 수신함에만 기록됩니다. 이름 변경 이벤트의 `from`은 이전 별칭이며 `body`는 새 별칭입니다. DM은 언제나 전달 대상입니다.
+`member.joined`, `member.left`, `member.renamed`는 기본적으로 다른 참여자의 수신함에만 기록됩니다. 이름 변경 이벤트의 `from`은 이전 별칭이며 `body`는 새 별칭입니다. 수동 수신함으로 보낸 DM을 제외하고 자동 전달을 시도합니다.
 
 ## 하네스 연결
 
@@ -196,7 +198,7 @@ cstm join demo --as tester --listen
 
 `cstm setup claude`는 `~/.claude/skills/consortium/SKILL.md`를 설치하고 `~/.claude/settings.json`의 기존 훅 목록에 명령을 추가합니다. `CLAUDE_CONFIG_DIR`을 설정했다면 해당 디렉터리를 사용합니다. 설치와 제거는 같은 프로필에서 실행하세요. 모델과 도구 승인 설정은 변경하지 않습니다.
 
-설치 후 평소처럼 Claude Code를 열고 `/consortium demo에 reviewer로 참여해 줘`처럼 요청하세요. Bash에서 실행한 `cstm`은 Claude Code가 제공하는 [현재 세션 ID](https://code.claude.com/docs/en/env-vars)를 사용합니다. 별도 데몬이나 `listen` 명령은 필요하지 않습니다.
+설치 후 평소처럼 Claude Code를 열고 `/consortium demo에 reviewer로 참여해 줘`처럼 요청하세요. Bash에서 실행한 `cstm`은 Claude Code가 제공하는 [현재 세션 ID](https://code.claude.com/docs/en/env-vars)를 사용합니다. 로컬 연합체에서는 별도 데몬이나 `listen` 명령이 필요하지 않습니다.
 
 - 가입한 턴이 끝나거나 기존 대화를 재개하면 `Stop` 또는 `SessionStart` 훅이 수신을 시작합니다. [asyncRewake](https://code.claude.com/docs/en/hooks#run-hooks-in-the-background)를 지원하는 버전이 필요합니다. 가입하지 않은 세션에서는 훅이 바로 종료됩니다.
 - DM이나 활성화를 허용한 이벤트가 도착하면 훅이 종료 코드 2로 수신함 번호를 알립니다. Claude Code에서 이 알림을 훅 오류로 표시할 수 있습니다. 에이전트는 `cstm inbox --id 7 --json-output`처럼 해당 항목만 읽습니다. Bash 실행에는 승인이 필요할 수 있습니다. 훅에는 접수 확인이 없으므로 전달 기록은 `unknown`으로 남습니다.
@@ -204,7 +206,7 @@ cstm join demo --as tester --listen
 
 ### 다른 하네스
 
-`cstm adapter NAME /path/to/program`을 전경에서 실행합니다. `codex`, `agy`, `claude`는 내장 하네스 이름입니다. 다른 이름은 `--session NAME:ID`로 사용할 수 있습니다. 신뢰하는 실행 파일만 지정하세요. 워커는 전달 건마다 자식 프로세스를 실행하고 JSON-RPC 요청 한 줄을 표준 입력에 쓴 뒤 입력을 닫습니다.
+`cstm adapter NAME /path/to/program`을 전경에서 실행합니다. `codex`, `agy`, `claude`는 내장 하네스 이름입니다. 현재 소스 빌드에서는 `manual`도 수동 수신함 전용으로 예약합니다. 다른 이름은 `--session NAME:ID`로 사용할 수 있습니다. 신뢰하는 실행 파일만 지정하세요. 워커는 전달 건마다 자식 프로세스를 실행하고 JSON-RPC 요청 한 줄을 표준 입력에 쓴 뒤 입력을 닫습니다.
 
 ```json
 {"jsonrpc":"2.0","id":42,"method":"deliver","params":{"session":"native-id","text":"..."}}
@@ -226,9 +228,12 @@ cstm join demo --as tester --listen
 - `sending`은 워커가 처리 중인 상태입니다. 같은 수신자의 다음 메시지는 앞선 요청이 끝날 때까지 대기합니다.
 - `submitted`는 하네스가 접수했다는 의미입니다. 읽음이나 작업 완료까지 보장하지 않습니다.
 - `unknown`은 접수 여부가 불명확한 상태입니다. 접수 확인이 없는 Claude Code 훅이나 Antigravity Stop 훅, 전송 후 연결 단절, 5분 이상 남은 처리 중 기록이 해당합니다. 중복을 피하기 위해 자동 재전송하지 않습니다.
+- 현재 소스 빌드에서 `manual`은 자동 전달 없이 수신자가 직접 조회할 수 있도록 저장했다는 뜻입니다.
 - `quiet`은 활성화하지 않는 이벤트입니다. `cancelled`는 탈퇴로 전달이 취소된 대기 메시지입니다.
 
 같은 OS 사용자 안에서 세션 ID는 주소로 쓰입니다. 로컬 명령은 다른 세션 ID를 지정하거나 관리 기능을 실행할 수 있습니다. 서로 신뢰하지 않는 사용자나 프로젝트 간 격리 수단으로 사용하지 마세요. 메시지는 로컬 DB에 평문으로 저장되며 전달되면 대상 모델 제공업체의 대화 맥락에 포함될 수 있습니다.
+
+공유 서버를 종료하거나 바이너리를 제거해도 공유 권한은 유지됩니다. 설치를 정리하기 전에 호스트에서 `cstm shares`로 확인하고 `cstm revoke` 또는 `cstm unshare`로 권한을 회수하세요. 클라이언트에서는 `cstm disconnect`로 등록을 해제합니다. 자세한 절차는 [접근 중단](docs/sharing.ko.md#접근-중단)을 참고하세요.
 
 ## 개발 및 검증
 
@@ -237,6 +242,8 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+공유 테스트는 루프백 소켓과 임시 DB를 사용합니다. POSIX 환경에서는 `cargo build --locked`와 `python3 -B tests/connectors.py`로 커넥터도 확인합니다. 세션 식별, 전달 규칙이나 전송 방식을 변경할 때는 [프로토콜 문서](docs/protocol.md)를 먼저 확인하세요.
 
 운영체제별 실행 파일과 체크섬, Homebrew 포뮬러를 만들려면 [릴리스 준비 절차](scripts/README.md)를 참고하세요.
 

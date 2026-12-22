@@ -8,9 +8,11 @@ For example, ask a Codex session to implement a change and a Claude Code session
 
 **Use this with trusted sessions under one OS account.** Messages are stored locally in plain text. Delivery can start a model turn, consume subscription usage, and send content to the recipient's model provider. See [Storage and trust](#storage-and-trust).
 
+**Source build only.** The experimental [sharing guide](docs/sharing.md) explains how to connect another machine to one consortium over SSH or HTTPS. The [connector guide](connectors/README.md) covers manual inboxes, Hermes Agent, Grok Bot, ChatGPT Dots and Meta Muse. These features are not in v0.2.0. See the [roadmap](ROADMAP.md) for design goals.
+
 ## Platform support
 
-Linux is the primary platform. Support for macOS and native Windows is experimental. All participants use the same local account and database.
+Linux is the primary platform. Support for macOS and native Windows is experimental. By default, all participants share one local account and database.
 
 | Platform | [Codex delivery](#codex) | Worker startup |
 | --- | --- | --- |
@@ -18,7 +20,7 @@ Linux is the primary platform. Support for macOS and native Windows is experimen
 | macOS | Unix socket, with an explicit path if needed | Manual |
 | Windows | Explicit authenticated loopback WebSocket | Manual |
 
-Antigravity and Claude Code use hooks independently of the Codex worker. On Windows, Antigravity runs commands through `cmd.exe` and Claude Code needs [command hooks with an argument list](https://code.claude.com/docs/en/hooks). Use native executables accessible on the agents’ PATH.
+For local rooms, Antigravity and Claude Code use hooks independently of the Codex worker. Remote automatic delivery also needs the client daemon for synchronization. On Windows, Antigravity runs commands through `cmd.exe` and Claude Code needs [command hooks with an argument list](https://code.claude.com/docs/en/hooks). Use native executables accessible on the agents’ PATH.
 
 ## Quick start
 
@@ -122,7 +124,7 @@ A consortium is a named group of sessions. Each session can join one group at a 
 | `cstm remove demo reviewer` | Remove a member as the local operator. |
 | `cstm delete demo --confirm` | Delete the group and its stored messages. |
 
-DMs always trigger a delivery attempt. Membership events (`member.joined`, `member.left`, `member.renamed`) go to the inbox quietly by default. A rename records the old alias in `from` and the new one in `body`.
+DMs trigger a delivery attempt unless the recipient uses a manual inbox. Membership events (`member.joined`, `member.left`, `member.renamed`) go to the inbox quietly by default. A rename records the old alias in `from` and the new one in `body`.
 
 The CLI checks `--session HARNESS:ID`, `CSTM_SESSION`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID`, and `CODEX_THREAD_ID` in that order. It uses the first available value. Run commands inside the agent shell for automatic detection.
 
@@ -186,7 +188,7 @@ Each watch delivers one notification. The next Stop starts another watch. If the
 
 ### Other clients
 
-Run `cstm adapter NAME /path/to/program` in the foreground and use `--session NAME:ID` for that client. The names `codex`, `agy`, and `claude` are reserved. Use a trusted executable. For each delivery, the worker starts a process, writes one JSON-RPC request line to stdin, and closes stdin.
+Run `cstm adapter NAME /path/to/program` in the foreground and use `--session NAME:ID` for that client. The names `codex`, `agy`, `claude` and (in the source build) `manual` are reserved. Use a trusted executable. For each delivery, the worker starts a process, writes one JSON-RPC request line to stdin, and closes stdin.
 
 ```json
 {"jsonrpc":"2.0","id":42,"method":"deliver","params":{"session":"native-id","text":"..."}}
@@ -212,6 +214,7 @@ Session IDs are addresses. Any process with the same local access can claim a se
 | `sending` | A worker is processing the item. Later items for that recipient wait. |
 | `submitted` | The client accepted the message or notification. The agent may still need to read it. |
 | `unknown` | No receipt was available, the connection dropped after sending, or the attempt exceeded five minutes. Claude Code hooks and Antigravity's Stop hook have no receipt. Automatic retries are suppressed to avoid duplicates. |
+| `manual` | Stored for explicit inbox access without automatic delivery (source build). |
 | `quiet` | A membership event was recorded without waking the session. |
 | `cancelled` | The recipient left while the item was pending. |
 
@@ -221,6 +224,8 @@ Session IDs are addresses. Any process with the same local access can claim a se
 - To update, let active deliveries finish and stop any manual worker with `cstm daemon stop`. Run `brew upgrade cstm`, repeat the cargo-binstall command, or replace the downloaded binary in place. For a source build, change `--tag` to the new version. Repeat the setup commands for your clients, restart the worker and reopen the sessions. For an active Linux user service, run `systemctl --user restart cstm.service`.
 - Before switching installation methods or removing the CLI, run **`cstm uninstall`** in the same account and profile. It removes matching managed entries and reports edits it preserved. Stop any manual worker. Use `brew uninstall cstm`, `cargo uninstall cstm` or delete the downloaded file. For an earlier Cargo install under `~/.local`, use `cargo uninstall --root "$HOME/.local" cstm`. The database and messages remain on disk.
 
+Stopping a sharing server or removing a binary does not revoke grants. Use `cstm shares`, `cstm revoke` or `cstm unshare` on the host and `cstm disconnect` on the client before retiring an installation. See [Stop access](docs/sharing.md#stop-access).
+
 ## Development
 
 ```sh
@@ -228,6 +233,8 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+The sharing tests use loopback sockets and temporary databases. For the POSIX connector checks, run `cargo build --locked` and `python3 -B tests/connectors.py`. See the [protocol](docs/protocol.md) before changing identity, delivery or transport behavior.
 
 For the manual release workflow, checksums and Homebrew tap, see [Preparing a release](scripts/README.md).
 
