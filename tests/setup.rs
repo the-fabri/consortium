@@ -22,6 +22,62 @@ fn isolate(c: &mut Command, home: &tempfile::TempDir) {
 
 #[cfg(unix)]
 #[test]
+fn codex_uninstall_checks_the_profile_before_comparing_identical_settings() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let codex = root.join("codex");
+    fs::write(&codex,r#"#!/bin/sh
+set -eu
+file="$CODEX_HOME/mcp.json"
+case "$2" in
+  add) printf '{"enabled":true,"transport":{"type":"stdio","command":"%s","args":["mcp"]}}\n' "$5" > "$file" ;;
+  get) if [ -f "$file" ]; then /bin/cat "$file"; else echo "No MCP server named" >&2; exit 1; fi ;;
+  remove) /bin/rm "$file" ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let invoke = |profile: &str, args: &[&str]| {
+        let output = isolated(&home)
+            .env("PATH", root)
+            .env("CODEX_HOME", root.join(profile))
+            .args(args)
+            .arg("--json-output")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let a = root.join("a/mcp.json");
+    let b = root.join("b/mcp.json");
+    let skill = root.join(".agents/skills/consortium/SKILL.md");
+    invoke("a", &["setup", "codex"]);
+    fs::create_dir(root.join("b")).unwrap();
+    fs::copy(&a, &b).unwrap();
+    invoke("b", &["setup", "codex"]);
+    invoke("c", &["setup", "codex"]);
+    invoke("b", &["uninstall"]);
+    assert!(a.exists() && b.exists() && skill.exists());
+    symlink(root.join("a"), root.join("another-name")).unwrap();
+    invoke("another-name", &["uninstall"]);
+    assert!(!a.exists() && b.exists() && skill.exists());
+    invoke("c", &["uninstall"]);
+    assert!(!root.join("c/mcp.json").exists() && !skill.exists());
+    let record = root.join(".local/state/cstm/setup.json");
+    let old = json!({"mcp":serde_json::from_slice::<Value>(&fs::read(&b).unwrap()).unwrap()});
+    fs::write(&record, old.to_string()).unwrap();
+    let result = invoke("b", &["uninstall"]);
+    assert!(result["notes"][0].as_str().unwrap().contains("unknown"));
+    assert!(b.exists());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(record).unwrap()).unwrap(),
+        old
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn homebrew_upgrade_keeps_the_registered_hook_path() {
     let home = tempfile::tempdir().unwrap();
     let prefix = home.path().canonicalize().unwrap().join("brew");

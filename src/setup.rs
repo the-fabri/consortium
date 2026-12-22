@@ -117,8 +117,24 @@ fn save(path: &Path, state: &Value) -> Result<()> {
         &serde_json::to_string_pretty(state)?,
     )
 }
-fn mcp() -> Result<Option<Value>> {
+fn codex_dir() -> Result<PathBuf> {
+    let dir = match env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        Some(v) => PathBuf::from(v),
+        None => platform::user_home()?.join(".codex"),
+    };
+    Ok(dir)
+}
+
+fn profile_key(dir: &Path) -> Result<String> {
+    dir.canonicalize()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("expected a UTF-8 Codex profile path"))
+}
+
+fn mcp(profile: &Path) -> Result<Option<Value>> {
     let output = Command::new("codex")
+        .env("CODEX_HOME", profile)
         .args(["mcp", "get", "consortium", "--json"])
         .output()
         .context("cannot run codex mcp get")?;
@@ -137,8 +153,12 @@ fn matches_mcp(v: &Value, exe: &str) -> bool {
         && v["transport"]["command"] == exe
         && v["transport"]["args"] == json!(["mcp"])
 }
-fn codex_change(args: &[&str]) -> Result<()> {
-    let result = Command::new("codex").arg("mcp").args(args).output()?;
+fn codex_change(profile: &Path, args: &[&str]) -> Result<()> {
+    let result = Command::new("codex")
+        .env("CODEX_HOME", profile)
+        .arg("mcp")
+        .args(args)
+        .output()?;
     ensure!(
         result.status.success(),
         "codex mcp: {}",
@@ -182,14 +202,30 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
         "existing skill differs; kept {}",
         paths.skill.display()
     );
-    let mut add_mcp = false;
+    let mut add_mcp = None;
     if codex {
-        match mcp()? {
+        let dir = codex_dir()?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
+        let profile = profile_key(&dir)?;
+        match mcp(Path::new(&profile))? {
             Some(v) => ensure!(
                 matches_mcp(&v, &paths.exe),
                 "existing consortium MCP entry differs"
             ),
-            None => add_mcp = true,
+            None => {
+                ensure!(
+                    state["codex_profiles"].is_null() || state["codex_profiles"].is_object(),
+                    "invalid Codex setup record"
+                );
+                add_mcp = Some(profile);
+            }
         }
     }
     let mut hooks = None;
@@ -222,14 +258,15 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
     if let Some(plan) = claude_plan {
         plan.apply(&paths, &manifest, &mut state)?;
     }
-    if add_mcp {
-        codex_change(&["add", "consortium", "--", &paths.exe, "mcp"])?;
-        let new = mcp()?.context("MCP registration missing")?;
+    if let Some(profile) = add_mcp {
+        let dir = Path::new(&profile);
+        codex_change(dir, &["add", "consortium", "--", &paths.exe, "mcp"])?;
+        let new = mcp(dir)?.context("MCP registration missing")?;
         ensure!(
             matches_mcp(&new, &paths.exe),
             "MCP registration verification failed"
         );
-        state["mcp"] = new;
+        state["codex_profiles"][profile] = new;
         save(&manifest, &state)?;
     }
     if let Some((raw, updated)) = hooks {
@@ -254,15 +291,48 @@ pub fn uninstall() -> Result<Value> {
     let (_lock, manifest, mut state) = managed()?;
     let mut removed = Vec::new();
     let mut preserved = Vec::new();
-    for key in [
-        "unit",
-        "mcp",
-        "hooks",
-        "claude_hooks",
-        "claude_skill",
-        "skill",
-    ] {
+    // Never infer ownership from identical command lines in different profiles.
+    // A pre-profile manifest cannot prove which registration it installed.
+    let mut notes = Vec::new();
+    if state.get("mcp").is_some() {
+        notes.push("Kept the legacy Codex registration because its profile is unknown. Inspect it with codex mcp get consortium in the original profile.");
+    }
+    if let Some(profiles) = state.get_mut("codex_profiles") {
+        let profiles = profiles
+            .as_object_mut()
+            .context("invalid Codex setup record")?;
+        let current = profile_key(&codex_dir()?).ok();
+        if profiles.keys().any(|key| Some(key) != current.as_ref()) {
+            notes.push("Kept Codex registrations for other profiles. Run cstm uninstall with their original CODEX_HOME to remove them.");
+        }
+        if let Some(profile) = current
+            && let Some(snapshot) = profiles.get(&profile)
+        {
+            let dir = Path::new(&profile);
+            match mcp(dir)? {
+                Some(current) if &current != snapshot => preserved.push("mcp"),
+                entry => {
+                    if entry.is_some() {
+                        codex_change(dir, &["remove", "consortium"])?;
+                    }
+                    profiles.remove(&profile);
+                    removed.push("mcp");
+                }
+            }
+        }
+        if profiles.is_empty() {
+            state.as_object_mut().unwrap().remove("codex_profiles");
+        }
+        if !removed.is_empty() {
+            save(&manifest, &state)?;
+        }
+    }
+    for key in ["unit", "hooks", "claude_hooks", "claude_skill", "skill"] {
         if state.get(key).is_none() {
+            continue;
+        }
+        if key == "skill" && (state.get("codex_profiles").is_some() || state.get("mcp").is_some()) {
+            notes.push("Kept the shared skill while a Codex registration is still recorded.");
             continue;
         }
         if key.starts_with("claude_") && state["claude_dir"] != json!(paths.claude) {
@@ -275,14 +345,6 @@ pub fn uninstall() -> Result<Value> {
             #[cfg(not(target_os = "linux"))]
             "unit" => true,
             "claude_hooks" => claude::remove_hooks(&paths, &state[key])?,
-            "mcp" => match mcp()? {
-                None => false,
-                Some(v) if state[key] == v => {
-                    codex_change(&["remove", "consortium"])?;
-                    false
-                }
-                _ => true,
-            },
             "hooks" => {
                 let raw = read(&paths.hooks)?;
                 let mut config = object(raw.as_deref())?;
@@ -333,7 +395,9 @@ pub fn uninstall() -> Result<Value> {
             save(&manifest, &state)?;
         }
     }
-    Ok(json!({"unregistered":removed,"preserved_modified":preserved,"data_preserved":true}))
+    Ok(
+        json!({"unregistered":removed,"preserved_modified":preserved,"notes":notes,"data_preserved":true}),
+    )
 }
 
 pub async fn doctor() -> Result<Value> {
@@ -376,7 +440,7 @@ pub async fn doctor() -> Result<Value> {
         "database_readable":db,"state_private":platform::private(&dir).unwrap_or(false),
         "skill":read(&p.skill)?.as_deref()==Some(SKILL),
         "daemon_reachable":daemon_error.is_none(),"daemon_error":daemon_error,"systemd":service,
-        "codex":{"version":version("codex"),"mcp":mcp().ok().flatten().is_some_and(|v|matches_mcp(&v,&p.exe)),"socket_reachable":socket_error.is_none(),"socket_error":socket_error},
+        "codex":{"version":version("codex"),"mcp":mcp(&codex_dir()?).ok().flatten().is_some_and(|v|matches_mcp(&v,&p.exe)),"socket_reachable":socket_error.is_none(),"socket_error":socket_error},
         "agy":{"version":version("agy"),"hooks":hooks}
     }))
 }

@@ -467,6 +467,9 @@ pub fn render(command: &Command, v: &Value) -> String {
                     names("preserved_modified")
                 ));
             }
+            for note in items(&v["notes"]) {
+                lines.push(format!("  {}", text(note)));
+            }
             lines.push("  Binary and local data preserved.".into());
             lines.join("\n")
         }
