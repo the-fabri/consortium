@@ -46,7 +46,7 @@ async fn handle(api: Api, headers: HeaderMap, Json(req): Json<Value>) -> Respons
     if matches!(api, Api::Mcp) {
         if headers
             .get("mcp-protocol-version")
-            .is_some_and(|v| !v.to_str().is_ok_and(|s| mcp::VERSIONS[1..].contains(&s)))
+            .is_some_and(|v| !v.to_str().is_ok_and(|s| mcp::Transport::Http.supports(s)))
         {
             return StatusCode::BAD_REQUEST.into_response();
         }
@@ -85,7 +85,7 @@ fn process(api: Api, key: &str, req: &Value) -> Result<Response> {
             actions::parse(req, actions::Access::Manual).and_then(|cmd| grant.manual(&tx, cmd))
         }
         Api::Mcp => {
-            let Some(response) = grant.mcp(tx, req) else {
+            let Some(response) = grant.mcp(tx, req, mcp::Transport::Http) else {
                 return Ok(StatusCode::ACCEPTED.into_response());
             };
             return Ok(Json(response).into_response());

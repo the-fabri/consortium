@@ -11,7 +11,20 @@ use std::{
     path::PathBuf,
 };
 
-pub const VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const LATEST: &str = "2025-11-25";
+
+#[derive(Clone, Copy)]
+pub enum Transport {
+    Stdio,
+    Http,
+}
+
+impl Transport {
+    pub fn supports(self, version: &str) -> bool {
+        matches!(version, "2025-03-26" | "2025-06-18" | LATEST)
+            || (matches!(self, Self::Stdio) && version == "2024-11-05")
+    }
+}
 
 fn tool(access: Access) -> Value {
     let mut actions = vec![
@@ -56,6 +69,7 @@ fn tool(access: Access) -> Value {
 
 pub fn respond(
     req: &Value,
+    transport: Transport,
     access: Access,
     execute: impl FnOnce(Command) -> Result<Value>,
 ) -> Option<Value> {
@@ -65,8 +79,8 @@ pub fn respond(
         "initialize" => {
             let protocol = p["protocolVersion"]
                 .as_str()
-                .filter(|v| VERSIONS.contains(v))
-                .unwrap_or("2025-11-25");
+                .filter(|v| transport.supports(v))
+                .unwrap_or(LATEST);
             json!({"protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":"consortium","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
@@ -108,7 +122,7 @@ pub fn serve(bind: Option<String>, credential: Option<PathBuf>) -> Result<()> {
                 if let Some(key) = &key {
                     remote::manual_mcp(key, &req)?
                 } else {
-                    respond(&req, access, |cmd| {
+                    respond(&req, Transport::Stdio, access, |cmd| {
                         let sid = match &bind {
                             Some(fixed) => fixed.clone(),
                             None => {

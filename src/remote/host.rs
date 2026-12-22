@@ -222,8 +222,13 @@ impl Grant {
 
     // Both MCP transports commit only a successful tool call. Discovery,
     // notifications and failed calls drop the transaction without a write.
-    pub fn mcp(&self, tx: Transaction<'_>, req: &Value) -> Option<Value> {
-        mcp::respond(req, actions::Access::Manual, |cmd| {
+    pub fn mcp(
+        &self,
+        tx: Transaction<'_>,
+        req: &Value,
+        transport: mcp::Transport,
+    ) -> Option<Value> {
+        mcp::respond(req, transport, actions::Access::Manual, |cmd| {
             let result = self.manual(&tx, cmd)?;
             tx.commit()?;
             Ok(result)
@@ -237,7 +242,7 @@ pub fn manual_mcp(key: &str, req: &Value) -> Result<Option<Value>> {
     let grant = authenticate(&tx, key)?
         .filter(|g| g.kind == "manual")
         .context("invalid or revoked manual credential")?;
-    Ok(grant.mcp(tx, req))
+    Ok(grant.mcp(tx, req, mcp::Transport::Stdio))
 }
 
 #[cfg(test)]
@@ -261,11 +266,15 @@ mod tests {
         };
         let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":"consortium","arguments":{"action":"join","name":"work","alias":"bot"}}});
-        let answer = grant.mcp(db.transaction()?, &req).unwrap();
+        let answer = grant
+            .mcp(db.transaction()?, &req, mcp::Transport::Stdio)
+            .unwrap();
         assert_eq!(answer["result"]["isError"], true);
         assert!(store::membership(&db, &grant.address("manual"))?.is_none());
         db.execute_batch("DROP TRIGGER reject_event")?;
-        let answer = grant.mcp(db.transaction()?, &req).unwrap();
+        let answer = grant
+            .mcp(db.transaction()?, &req, mcp::Transport::Stdio)
+            .unwrap();
         assert_eq!(answer["result"]["isError"], false);
         assert!(store::membership(&db, &grant.address("manual"))?.is_some());
         Ok(())

@@ -143,6 +143,13 @@ def check(url):
     assert post(path, header, init)["result"]["protocolVersion"] == "2025-11-25"
     ready = {"jsonrpc": "2.0", "method": "notifications/initialized"}
     post(path, header, ready, status=202)
+    for requested in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
+        hello = rpc("initialize", dict(init["params"], protocolVersion=requested))
+        agreed = post(path, header, hello)["result"]["protocolVersion"]
+        assert agreed == ("2025-11-25" if requested == "2024-11-05" else requested)
+        version = {"MCP-Protocol-Version": agreed}
+        post(path, header, ready, extra=version, status=202)
+        post(path, header, rpc("tools/list", {}), extra=version)
     tools = post(path, header, rpc("tools/list", {}))["result"]["tools"]
     schema = tools[0]["inputSchema"]["properties"]
     assert "session" not in schema and "create" not in schema["action"]["enum"]
