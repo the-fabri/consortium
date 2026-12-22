@@ -4,6 +4,8 @@
 
 This feature is experimental and requires the source build on both machines. The v0.2.0 release does not include these commands. Run `cargo build --locked` and use the resulting `target/debug/cstm` (or `cstm.exe`) consistently, including in workers. Check `cstm share --help` before proceeding.
 
+**Upgrading a previous source build.** Follow the [backup procedure](../README.md#updates-and-removal) first. On both ends, check that `cstm reply --help` shows `<UUID>`. The first database migration updates stored link endpoints to `/v2/link`. Update the proxy route as well. Run `cstm sync lab` on the client with the registered local name to reconcile outstanding deliveries before restarting workers.
+
 ## What a connection allows
 
 Local use requires no network listener. The person hosting a consortium issues one invitation per connecting OS account. Each invitation grants access to exactly one consortium. A connecting account can register a different local name for it. All trusted processes under that account can discover it, join sessions, and act as those sessions. Use different accounts if you need isolation.
@@ -49,14 +51,14 @@ cstm send author 'Which file should I review?'
 
 # Host session, after joining
 cstm inbox
-cstm reply 7 'Start with the parser.'
+cstm reply 94aa14d9-e0fe-4321-ad4a-22805a83c340 'Start with the parser.'
 ```
 
-Replace 7 with the received ID. Run `join` in the conversation with its native integration. Antigravity still uses `join ... --listen`. A connection alone never joins a session. A machine can host a local consortium and connect to another at the same time.
+Replace the example UUID with the received DM's UUID. Run `join` in the conversation with its native integration. Antigravity still uses `join ... --listen`. A connection alone never joins a session. A machine can host a local consortium and connect to another at the same time.
 
 ## HTTPS proxy
 
-Alternatively, terminate HTTPS at a trusted reverse proxy in front of the host's loopback listener. For machine connections forward only POST requests to `/v1/link`, preserving the authorization header. Use `--server https://consortium.example.com` on the client. A URL prefix is supported if the proxy strips that prefix. TLS verification uses the bundled public roots. The client rejects cleartext non-loopback addresses, redirects, credentials in the URL and environment proxies.
+Alternatively, terminate HTTPS at a trusted reverse proxy in front of the host's loopback listener. For machine connections forward only POST requests to `/v2/link`, preserving the authorization header. Use `--server https://consortium.example.com` on the client. A URL prefix is supported if the proxy strips that prefix. TLS verification uses the bundled public roots. The client rejects cleartext non-loopback addresses, redirects, credentials in the URL and environment proxies.
 
 For hosted connectors, expose only the required [manual endpoint](../connectors/README.md). The server rejects browser origins. At the proxy, limit requests, disable retries of writes, caching and sensitive logging, and restrict who can reach it. A reverse proxy that injects credentials for arbitrary callers would give those callers the associated access.
 
@@ -68,7 +70,9 @@ Include the [NGINX example](nginx-link.conf) inside a dedicated HTTPS `server` b
 - The client's `cstm daemon` also synchronizes automatic notifications approximately every two seconds. Run the daemon on each connecting machine that needs automatic delivery, even with Antigravity or Claude Code. Keep the usual listener, hook or adapter running. A manual inbox needs no worker.
 - `cstm sync lab` runs one exchange and reports connection errors. Each exchange offers the first eligible item per participant. An offline client can catch up when the host and worker reconnect. Until the next receipt arrives, the host may still show `pending` for an item the client has processed.
 - A local worker deduplicates by membership and host message ID. It returns `submitted` or `unknown` after delivery. Losing a sync response can repeat a receipt without replaying the local job. A rejected attempt can be retried locally. `unknown` never triggers automatic resubmission.
-- If joining was interrupted, check `whoami` or retry the same join with the same alias. The reserved handle prevents duplicate memberships. When the host removes a participant, synchronize before joining again. A fresh membership cannot access the previous inbox.
+- A refused first connection releases the session immediately. An ambiguous join reserves the session without enabling deliveries or recovery prompts. Retry with the same alias, or run `whoami` or an explicit `cstm sync lab` after reconnecting. These confirm an existing membership or release a reservation the host never received. Use `leave` to cancel. A delayed join cannot reactivate a cancelled handle.
+- `leave` and `disconnect` report outstanding results before the host retires members. An unconfirmed departure pauses new deliveries. Retry the operation or run `cstm sync lab` to resume any remaining memberships. A forced revocation leaves offered items without a final receipt in `unknown` and cancels queued items that never left the host.
+- Review recent sends with `cstm history author --latest --limit 5`. See [Membership and messages](../README.md#membership-and-messages) for full and paged reads.
 
 ## Stop access
 

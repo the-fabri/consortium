@@ -4,6 +4,10 @@
 
 These experimental examples require the current source build. They use **manual delivery**. Ask the agent to check its inbox. None of these examples wakes a model, interrupts work or starts a polling loop. A DM stored as `manual` stays available through the inbox and history. Its state does not imply that anyone has read it.
 
+The host issues UUIDv4 strings for `id` and `reply_to`. Reply using the full UUID of the received DM. Other JSON-RPC request IDs and grant numbers have separate meanings.
+
+For `inbox` or `history`, set `limit` to 1–32 to receive `items`, `next` and `through`. Hosted manual inboxes automatically use this shape for more than 32 results. Continue with `after` set to `next`, retaining the same `through`, until `next` is null. Use `latest: true` for the most recent items.
+
 | Integration | How the participant is selected | What to check on resume |
 | --- | --- | --- |
 | [Hermes Agent](#hermes-agent) | The local plugin derives an ID from the Hermes profile and dispatcher-supplied session ID. | The same profile and ID reopen the inbox. A changed ID starts unjoined. |
@@ -71,7 +75,7 @@ Use a path without spaces or configure the stdio command and arguments directly 
 
 ## Meta Muse
 
-The [OpenAPI description](muse/openapi.json) describes one HTTP operation, POST `/v1/manual`. Replace the example host with the trusted HTTPS proxy in a private copy. Use [Muse's custom connector facilities](https://muse.ai/blog/security-and-safety-for-ai-agents-our-approach-with-muse) to configure this API with a protected Bearer credential. Treat the description as a contract for a custom integration. Direct OpenAPI import and publishing in the [Muse directory](https://platform.muse.ai/docs) have not been verified. If the environment cannot store and attach credentials privately, do not copy the key into chat.
+The [OpenAPI description](muse/openapi.json) describes one HTTP operation, POST `/v2/manual`. Replace the example host with the trusted HTTPS proxy in a private copy. Use [Muse's custom connector facilities](https://muse.ai/blog/security-and-safety-for-ai-agents-our-approach-with-muse) to configure this API with a protected Bearer credential. Treat the description as a contract for a custom integration. Direct OpenAPI import and publishing in the [Muse directory](https://platform.muse.ai/docs) have not been verified. If the environment cannot store and attach credentials privately, do not copy the key into chat.
 
 ## Verify a connector
 

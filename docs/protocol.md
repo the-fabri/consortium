@@ -1,4 +1,4 @@
-# Consortium sharing protocol v1 (experimental)
+# Consortium sharing protocol v2 (experimental)
 
 Read this before changing the participant API, trust boundary or delivery queue. See [operator setup](sharing.md) and [service connectors](../connectors/README.md) for configuration. The three HTTP endpoints are independent. Publish only those required.
 
@@ -12,8 +12,8 @@ The machine that owns the consortium keeps the authoritative database. SSH forwa
 | Default stdio MCP | Codex `_meta.threadId` on each call | Session actions, discovery and local creation |
 | Bound stdio MCP | Launcher's fixed custom harness and ID | Local discovery and participation |
 | Credential stdio MCP and POST `/mcp` | One host-issued manual credential | One manual participant in one room |
-| POST `/v1/manual` | Same manual credential type | Same participant API using JSON |
-| POST `/v1/link` | One invitation or machine grant | One account connection to one room |
+| POST `/v2/manual` | Same manual credential type | Same participant API using JSON |
+| POST `/v2/link` | One invitation or machine grant | One account connection to one room |
 
 The CLI and MCP share the [participant operations](../src/actions.rs). A tool argument never chooses an identity or supplies executable CLI flags. The [host](../src/remote/host.rs) resolves a credential digest and applies the operation inside one transaction. A machine can act for every session under its own grant. It has no cross-grant authority, even if another machine uses identical session IDs. Harness names and aliases are display data.
 
@@ -21,18 +21,30 @@ An invitation is exchanged once. Each secret has 32 random bytes encoded as lowe
 
 Handle generation is per membership. The host accepts a repeat of an active join with the original alias and harness after a lost response. Removed handles cannot join again. Leaving and joining anew generates a fresh handle. Revoke and unshare retire the corresponding remote memberships. Disconnecting a client normally revokes the grant on the host. Local-only removal cannot revoke a remote credential.
 
+An unresolved reservation blocks a second join. Only confirmed memberships participate in automatic sync, delivery and listener recovery. With an explicit sync, a client can send `resolve: true` for an unresolved handle. If it is missing, the host records that handle as cancelled under its grant before returning `active: false`. Calling `whoami` or `leave` for a missing handle performs the same cancellation and returns `{"inactive":true}`. A background poll cannot cancel an in-flight join.
+
+## Message references and pages
+
+Every host independently assigns [UUIDv4](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.4) to each DM and each recipient's event. This requires neither a machine registry nor synchronized clocks. The CLI, MCP, adapters, notifications, offers and receipts all use the same hyphenated UUID string. The receiving membership and the original sender still determine whether a reply is permitted. The reference alone grants no access. Grant numbers and unrelated JSON-RPC request IDs keep their own types.
+
+For example, the recipient of a DM can call `{"action":"reply","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340","body":"Received"}`. The new DM gets its own UUID and carries the original UUID as `reply_to`. The field is null on an original message. A worker uses `Job.row_id` only for its local SQLite queue. The database's append order determines delivery order even when timestamps are identical.
+
+For `inbox` without `id` and for `history`, a limit of 1–32 requests a page. A page contains `items`, `next` and `through`. Continue with `after` set to the previous `next` and keep the initial `through` value. Both cursors are full message UUIDs scoped to this inbox or this pair of memberships. `after` is exclusive and `through` is inclusive. A null `next` ends the scan. New arrivals are outside this range. Delivery states can still change. Use `latest: true` without `after` for a single recent page in chronological order.
+
+The CLI fetches all pages for an unqualified list and returns one array. A direct hosted call without paging options returns an array for up to 32 messages and a page for longer results. Set `limit` for a consistent page shape. The 65,536-byte body limit and page size bound each link response below 16 MiB even with JSON escaping.
+
 ## Machine exchange
 
-POST JSON with `Authorization: Bearer <secret>`. Use TLS at the proxy or a private SSH tunnel to loopback. The client never follows redirects. An invalid secret yields HTTP 401. A rejected operation yields 400 and an error object. A timeout, unexpected response or disconnect may follow a successful write. Do not replay a DM automatically. Only the operations below are accepted on `/v1/link`.
+POST JSON with `Authorization: Bearer <secret>`. Use TLS at the proxy or a private SSH tunnel to loopback. The client never follows redirects. An invalid secret yields HTTP 401. A rejected operation yields 400 and an error object. A timeout, unexpected response or disconnect may follow a successful write. Do not replay a DM automatically. Only the operations below are accepted on `/v2/link`.
 
 | Operation | Input | Response |
 | --- | --- | --- |
 | `connect` | Invitation, `{"op":"connect"}` | Host room name and new secret in `key`. The invitation no longer works. |
 | `call` | Machine key, `op`, `handle`, `harness`, `args` | Participant result. Join targets the granted room. |
 | `sync` | Machine key, `op`, `entries` | One entry per handle, in request order |
-| `disconnect` | Machine key, `{"op":"disconnect"}` | `{"disconnected":true}` |
+| `disconnect` | Machine key, `op` and any final `receipts` | `{"disconnected":true}` |
 
-The host owns inbox contents, message IDs and reply relationships. The connecting machine keeps a local worker queue. Worker state transitions use `Job.row_id`. The ID in notifications, external adapter calls, tool output and replies is `Job.id` from the host. This distinction matters when two hosts both issue message 7.
+Before a normal leave or disconnect, the client pauses new claims and snapshots unreported results. A top-level `receipts` array contains `handle`, `id` and `state` for each result. A leave can only report its own handle. An unclaimed job is `cancelled`, an in-flight attempt is `unknown`, and a completed attempt keeps its result. The host applies these receipts and retires memberships atomically. Forced revocation labels an outstanding offer without a receipt `unknown`. An explicit sync resolves an interrupted departure.
 
 ```mermaid
 sequenceDiagram
@@ -54,10 +66,14 @@ A batch contains at most 16 entries. Each has a `handle` and may include `holdin
 
 The client imports the response and records receipt acceptance atomically, rechecking that the link and local membership still exist. A unique constraint prevents duplicate delivery on a repeated offer. If a receipt response is lost, the same receipt is harmless. This is not a guarantee that a model has read the message. The server cannot recall copies already transferred, and the design assumes one durable client database per machine credential. Do not clone an active client database onto another machine.
 
+## Upgrading old queues
+
+Stop all old writers and back up the private state before the [upgrade](sharing.md). The first open rebuilds unversioned queue tables in one transaction, assigns UUIDs on the host, resolves reply links there and updates stored link paths. Only v2 link and manual routes are served. The first sync compares a previously unreported v1 import to the host's pending head using a per-handle fingerprint of the old queue position. A match restores the authoritative UUID and parent on the existing local row while retaining its delivery state. A mismatch means the host advanced before the upgrade. No lookup, reply or receipt accepts a numeric ID. This also handles identical bodies created in the same second.
+
 ## Manual and MCP transports
 
-POST `/v1/manual` accepts a participant arguments object. See the [OpenAPI schema](../connectors/muse/openapi.json). With a manual grant, `list` shows just the granted room. Incoming DMs remain in state `manual`. They are retrieved explicitly and never run a worker or produce a receipt. One key represents one inbox even if multiple chats call it.
+POST `/v2/manual` accepts a participant arguments object. See the [OpenAPI schema](../connectors/muse/openapi.json). With a manual grant, `list` shows just the granted room. Incoming DMs remain in state `manual`. They are retrieved explicitly and never run a worker or produce a receipt. One key represents one inbox even if multiple chats call it.
 
-POST `/mcp` uses the JSON response mode of [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). Use `initialize`, `notifications/initialized`, `tools/list` and `tools/call` with tool name `consortium`. Notifications receive 202. The server offers no SSE stream or transport-level session. It rejects browser origins and unsupported protocol headers. This private static bearer deployment requires a client that can supply headers. For a client needing OAuth discovery, use a supported private stdio transport or implement a separate [MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) integration.
+POST `/mcp` uses the JSON response mode of [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). Use `initialize`, `notifications/initialized`, `tools/list` and `tools/call` with tool name `consortium`. HTTP supports `2025-03-26`, `2025-06-18` and `2025-11-25`. An unsupported initialization request negotiates `2025-11-25`. Send the negotiated version in the `MCP-Protocol-Version` header. Stdio also supports `2024-11-05`. Notifications receive 202. The server offers no SSE stream or transport-level session. It rejects browser origins and unsupported protocol headers. This private static bearer deployment requires a client that can supply headers. For a client needing OAuth discovery, use a supported private stdio transport or implement a separate [MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) integration.
 
 The connector selects its delivery mechanism. A custom harness with a trusted session ID can bind stdio per session and pair it with a [JSON-RPC delivery adapter](../README.md#other-clients). Without an official wake path, use the manual inbox and expose that limitation. Without a trustworthy session ID, issue a dedicated manual credential and disclose which conversations can access it.

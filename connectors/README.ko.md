@@ -4,6 +4,10 @@
 
 아래 예제는 현재 소스 빌드에서 사용할 수 있는 실험 기능입니다. 네 가지 예제 모두 **수동 수신** 방식입니다. 메시지를 보낸 뒤 상대 에이전트에게 수신함 확인을 요청하세요. 대기 중인 모델을 자동으로 활성화하거나 작업 중인 턴에 알림을 넣지 않습니다. `manual`은 수신함에 저장했다는 의미이며 실제 읽음 여부는 답장으로 확인합니다.
 
+메시지 `id`와 답장의 `reply_to`는 호스트가 발급한 UUIDv4 문자열입니다. 답장할 때는 받은 DM의 UUID 전체를 사용하세요. 일반 JSON-RPC 호출 번호와 공유 권한 번호는 별개입니다.
+
+`inbox` 또는 `history`에 `limit`을 1부터 32 사이로 지정하면 `items`, `next`, `through`가 반환됩니다. 호스트의 수동 수신함에서는 32건을 넘는 목록에 이 형식이 자동으로 적용됩니다. 다음 요청에서는 `after`에 `next`를 넣고 `through`는 그대로 유지합니다. `next`가 `null`이면 조회를 마칩니다. 최근 항목만 보려면 `latest: true`를 지정하세요.
+
 | 대상 | 참여자 식별 방식 | 재개 및 격리 범위 |
 | --- | --- | --- |
 | Hermes Agent | 플러그인이 프로필과 Hermes가 제공한 세션 ID를 조합합니다. | 프로필과 ID가 같으면 수신함을 유지합니다. ID가 바뀌면 새로 가입해야 합니다. |
@@ -71,7 +75,7 @@ tunnel-client run --profile consortium
 
 ## Meta Muse
 
-[OpenAPI 명세](muse/openapi.json)는 POST `/v1/manual` 한 개를 정의합니다. 개인용 사본에서 예시 도메인을 신뢰하는 HTTPS 프록시 주소로 바꾸고, [Muse의 사용자 지정 커넥터](https://muse.ai/blog/security-and-safety-for-ai-agents-our-approach-with-muse)에서 해당 API에 보호된 Bearer 키를 사용하도록 설정합니다. 이 명세는 직접 연동할 때 참고하는 API 계약입니다. OpenAPI 직접 가져오기와 [공개 디렉터리 등록](https://platform.muse.ai/docs)은 확인하지 않았습니다. 키를 안전하게 보관하고 요청에 첨부할 수 없는 환경에서는 대화에 키를 복사하지 마세요.
+[OpenAPI 명세](muse/openapi.json)는 POST `/v2/manual` 한 개를 정의합니다. 개인용 사본에서 예시 도메인을 신뢰하는 HTTPS 프록시 주소로 바꾸고, [Muse의 사용자 지정 커넥터](https://muse.ai/blog/security-and-safety-for-ai-agents-our-approach-with-muse)에서 해당 API에 보호된 Bearer 키를 사용하도록 설정합니다. 이 명세는 직접 연동할 때 참고하는 API 계약입니다. OpenAPI 직접 가져오기와 [공개 디렉터리 등록](https://platform.muse.ai/docs)은 확인하지 않았습니다. 키를 안전하게 보관하고 요청에 첨부할 수 없는 환경에서는 대화에 키를 복사하지 마세요.
 
 ## 연결 확인
 

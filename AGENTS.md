@@ -24,7 +24,7 @@ Linux, macOS, Windows에서 한 컴퓨터의 같은 사용자 계정으로 실�
 
 - 원격 공유나 하네스 확장을 설계할 때는 [로드맵](ROADMAP.ko.md)에서 합의한 방향과 미결 사항을 확인합니다. 개발 과제와 진행 상태는 [GitHub Issues](https://github.com/the-fabri/consortium/issues)에서 관리합니다.
 - 사용자에게 보이는 동작과 설치 절차는 [README.md](README.md)에서 확인합니다. 명령이나 출력이 바뀌면 [CLI 진입점](src/main.rs), [세션에 제공하는 스킬](skills/consortium/SKILL.md), 사용 예시가 서로 일치하는지 확인합니다.
-- 로컬과 원격의 공통 작업은 [참여자 명령](src/actions.rs)을 확인합니다. 원격 권한이나 동기화를 바꿀 때는 [프로토콜](docs/protocol.md)과 [공유 테스트](tests/sharing.rs)를 함께 읽습니다. 하네스에 표시하는 호스트 메시지 번호와 로컬 워커의 처리 번호를 구분합니다.
+- 로컬과 원격의 공통 작업은 [참여자 명령](src/actions.rs)을 확인합니다. 원격 권한이나 동기화를 바꿀 때는 [프로토콜](docs/protocol.md)과 [공유 테스트](tests/sharing.rs)를 함께 읽습니다. 외부 메시지 참조는 [UUIDv4 검증과 페이지 옵션](src/message.rs)을 사용하고, SQLite의 숫자 키는 DB 내부에서만 사용합니다.
 - 외부 연동은 [커넥터 안내](connectors/README.ko.md)에서 대화 식별과 수동 수신함의 공유 범위를 확인합니다. 로컬 계약 검증은 [커넥터 테스트](tests/connectors.py)로 수행하며, 실제 계정 설정과 터널 공개는 별도로 승인된 범위를 따릅니다.
 - 운영체제에 따라 달라지는 저장 경로, 권한, 데몬 제어는 [플랫폼 모듈](src/platform/mod.rs)에서 관리합니다. 하네스별 프로토콜과 분리하고, 교차 컴파일 검사와 해당 OS에서의 실제 실행 검증을 구분합니다.
 - 가입 관계나 전달 상태를 바꿀 때는 [저장소 로직](src/store.rs)과 [SQLite 스키마](src/schema.sql)를 함께 읽습니다. 기존 DB를 열었을 때의 동작과 대기 중인 메시지의 보존 방법을 확인합니다.

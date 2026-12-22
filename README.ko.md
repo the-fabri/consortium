@@ -6,6 +6,8 @@ Consortium은 Codex, Antigravity, Claude Code에서 작업 중인 대화를 하�
 
 **현재 소스 빌드에서만 제공하는 실험 기능**으로 [머신 간 연합체 공유](docs/sharing.ko.md)와 [수동 수신함 및 커넥터](connectors/README.ko.md)가 있습니다. Hermes Agent, Grok Bot, ChatGPT Dots, Meta Muse의 연동 예제를 포함합니다. 배포된 v0.2.0에는 이 기능들이 없습니다. 설계 방향은 [로드맵](ROADMAP.ko.md)에서 확인하세요.
 
+**현재 소스 빌드에서 메시지 참조 방식이 변경됐습니다.** DM과 이벤트에는 UUIDv4 문자열을 사용합니다. 배포된 v0.2.0은 숫자를 사용합니다. 기존 데이터를 새 빌드로 열기 전에 [설치 관리](#설치-관리)를 확인하세요.
+
 ## 운영체제 지원 범위
 
 주요 지원 플랫폼은 Linux입니다. macOS와 Windows 네이티브 지원은 실험 단계입니다.
@@ -97,12 +99,16 @@ cstm members
 cstm send compiler '검토할 파일을 알려 주세요.'
 cstm history compiler
 
-# 첫 번째 세션에서 수신한 DM의 ID를 확인하고 예시의 2를 해당 ID로 바꿔 답장합니다.
+# 첫 번째 세션에서 수신한 DM의 ID를 확인하고 예시의 UUID를 해당 ID로 바꿔 답장합니다.
 cstm inbox
-cstm reply 2 'src/store.rs를 확인해 주세요.'
+cstm reply 94aa14d9-e0fe-4321-ad4a-22805a83c340 'src/store.rs를 확인해 주세요.'
 ```
 
 ## 설치 관리
+
+**UUID로 이전할 때**는 이전 버전의 데몬, 서버, MCP 프로세스와 어댑터를 모두 중지한 뒤 상태 디렉터리를 비공개 위치에 백업하세요. 새 빌드는 DB를 처음 열 때 기존 메시지마다 UUIDv4를 발급하고 답장 관계와 전달 상태를 유지합니다. 이전 알림에 적힌 숫자로는 조회하거나 답장할 수 없습니다. `inbox` 또는 `history`에서 새 UUID를 확인하세요. [원격 공유](docs/sharing.ko.md)를 사용한다면 양쪽 실행 파일과 프록시 경로, 스킬, 어댑터를 함께 갱신하세요. 이전 버전으로 되돌리려면 해당 버전으로 백업한 데이터를 복원하세요.
+
+현재 소스 빌드는 Codex MCP를 등록한 `CODEX_HOME`의 실제 경로와 등록 설정을 함께 기록합니다. 관리하는 프로필마다 `cstm uninstall`을 실행하세요. 직접 등록한 설정과 프로필 정보가 없는 구버전 기록은 보존합니다. 구버전 등록을 직접 제거하기 전에 원래 프로필에서 `codex mcp get consortium`으로 확인하세요.
 
 - `cstm doctor`를 일반 터미널에서 실행하면 바이너리, 스킬, DB, 각 하네스 설정, systemd와 소켓 연결 상태를 확인할 수 있습니다. 샌드박스에서 소켓 접근이 차단되면 데몬이 실행 중이어도 해당 환경에서 연결할 수 없다고 표시합니다.
 - 공통 스킬은 `~/.agents/skills/consortium/SKILL.md`에 설치합니다. `cstm install`은 스킬만 복사하는 기존 명령입니다. 버전 관리와 제거가 필요하면 처음부터 `setup`으로 설치하세요.
@@ -125,7 +131,11 @@ cstm --json-output inbox
 cstm events status --json-output
 ```
 
-MCP, ACP, Hook과 외부 어댑터의 통신 형식은 그대로 유지합니다. `cstm hook config`는 바로 복사할 수 있도록 기본적으로 들여쓴 JSON을 출력합니다.
+`--json-output`은 일반 CLI 출력에만 적용됩니다. 새 빌드는 외부 어댑터에 JSON-RPC 요청 ID로 메시지 UUID를 전달합니다. `cstm hook config`는 바로 복사할 수 있도록 기본적으로 들여쓴 JSON을 출력합니다.
+
+현재 소스 빌드에서 `reply`와 `inbox --id`에는 수신함에 표시된 UUID 전체를 지정하세요. 현재 가입에서 받은 DM에만 답장할 수 있으며 원래 발신자가 계속 참여 중이어야 합니다. `revoke`에 쓰는 권한 번호는 그대로 유지합니다.
+
+송신 결과를 확인하려면 `cstm history reviewer --latest --limit 5`로 최근 다섯 건을 조회할 수 있습니다. CLI에서 `inbox`와 `history`의 기본 JSON 결과는 전체 배열입니다. 페이지별로 조회하려면 `--limit`에 1부터 32 사이의 값을 지정하고 `items`를 읽습니다. 다음 요청의 `--after`에는 직전 응답의 `next`를, `--through`에는 첫 응답의 `through`를 넣습니다. 이렇게 하면 첫 조회 이후 추가된 메시지는 제외됩니다. 두 UUID 모두 해당 수신함 또는 대화에 속해야 합니다. `next`가 `null`이면 마지막 페이지입니다.
 
 ## 참여 관리
 
@@ -148,7 +158,7 @@ MCP, ACP, Hook과 외부 어댑터의 통신 형식은 그대로 유지합니다
 
 ### Codex
 
-사용자 서비스는 `systemctl --user status cstm.service`로 확인합니다. 수동 데몬은 `cstm daemon start|status|stop`으로 관리합니다. 같은 상태 디렉터리에 두 데몬을 동시에 실행할 수 없습니다.
+사용자 서비스는 `systemctl --user status cstm.service`로 확인합니다. 수동 데몬은 `cstm daemon start|status|stop`으로 관리합니다. 같은 상태 디렉터리에 두 데몬을 동시에 실행할 수 없습니다. 종료를 요청하면 데몬은 발송 전 준비 중인 DM을 대기열로 되돌립니다. 이미 발송한 요청과 진행 중인 동기화가 끝나고 DB 처리를 마친 뒤에 종료를 알립니다.
 
 `setup codex`는 Codex CLI로 표준 입출력 MCP 서버 `cstm mcp`를 등록합니다. MCP는 요청마다 Codex가 전달한 `_meta.threadId`로 세션을 결정합니다. ID가 없는 요청은 거절합니다. 가입, 조회, DM, 이벤트 설정을 지원하며, 다른 참여자 제거와 연합체 삭제는 관리용 CLI에서 수행합니다. MCP 도구 호출에는 하네스의 승인 정책이 적용됩니다.
 
@@ -161,7 +171,7 @@ Windows에서는 실험 단계인 [WebSocket 연결](https://developers.openai.c
 3. 전달 데몬과 `doctor`를 실행하는 환경에 `CSTM_CODEX_WS=ws://127.0.0.1:4500`과 `CSTM_CODEX_TOKEN_FILE`을 설정합니다. 후자에는 위 토큰 파일의 절대 경로를 지정합니다. `CSTM_CODEX_SOCKET`은 설정하지 마세요. 숫자로 표기한 루프백 주소만 허용합니다.
 4. 환경 변수를 변경하면 전달 데몬을 재시작합니다. 연결할 때마다 토큰을 전송하므로 다른 프로세스가 포트를 차지하지 않도록 App Server를 종료하기 전에 전달 데몬부터 중지하세요.
 
-데몬은 [App Server](https://developers.openai.com/codex/app-server/)에서 대상 thread를 조회합니다. 메시지는 `turn/start`에 빈 `input`과 `toolOutput`을 지정해 `consortium_inbox` 도구 결과로 전달합니다. 대기 중에는 새 턴이 시작되고 작업 중에는 기존 턴에 결과가 추가됩니다. 이 요청을 지원하지 않는 서버가 거절하면 메시지를 대기 상태로 두며 사용자 입력으로 재전송하지 않습니다. 로드되지 않은 세션은 강제로 재개하지 않습니다. 연결되지 않은 하네스에는 메시지가 대기합니다. 하네스가 접수한 뒤 모델이 실제 내용을 언제 반영할지는 달라질 수 있습니다.
+데몬은 [App Server](https://developers.openai.com/codex/app-server/)에서 대상 thread를 조회합니다. 메시지는 `turn/start`에 빈 `input`과 `toolOutput`을 지정해 `consortium_inbox` 도구 결과로 전달합니다. 대기 중에는 새 턴이 시작되고 작업 중에는 기존 턴에 결과가 추가됩니다. 접수 전에 거절된 것이 확실한 요청만 대기열로 되돌립니다. 진행 알림 이후의 오류나 접수 여부가 불분명한 내부 오류는 `unknown`으로 처리합니다. ACP에도 같은 재시도 기준을 적용합니다. 사용자 입력으로 재전송하지 않습니다. 로드되지 않은 세션은 강제로 재개하지 않습니다. 연결되지 않은 하네스에는 메시지가 대기합니다. 하네스가 접수한 뒤 모델이 실제 내용을 언제 반영할지는 달라질 수 있습니다.
 
 ### Antigravity
 
@@ -188,7 +198,7 @@ cstm join demo --as tester --listen
 
 수신 프로세스는 유휴 상태에서 15초 간격으로, 그리고 알림을 보내기 직전에 `agentapi` 연결을 확인합니다. 연결을 확인하지 못하면 수신 프로세스가 종료되어 다음 실행에 잠금을 넘깁니다. 알림 전송을 시작하기 전에 연결이 끊긴 경우에는 메시지를 `pending`으로 보존합니다.
 
-수신 프로세스는 `agy agentapi send-message`로 자기 대화에 메시지 번호를 알립니다. 사용자로 가장하는 옵션은 사용하지 않습니다. 본문은 시스템 알림과 프로세스 인수에 포함하지 않습니다. 에이전트는 예를 들어 `cstm inbox --id 7 --json-output`으로 그 항목만 읽습니다. 조회에 하네스의 승인이 필요할 수 있습니다. `submitted`는 알림 접수를 뜻합니다.
+수신 프로세스는 `agy agentapi send-message`로 자기 대화에 메시지 UUID를 알립니다. 사용자로 가장하는 옵션은 사용하지 않습니다. 본문은 시스템 알림과 프로세스 인수에 포함하지 않습니다. 에이전트는 예를 들어 `cstm inbox --id UUID --json-output`으로 그 항목만 읽습니다. 조회에 하네스의 승인이 필요할 수 있습니다. `submitted`는 알림 접수를 뜻합니다.
 
 수신 프로세스가 없으면 Stop 훅이 턴 종료 직전에 메시지 한 건을 전달합니다. 반복적인 자동 연장을 막기 위해 이미 연장된 턴은 건너뜁니다. 훅만으로는 대기 중인 TUI를 깨울 수 없습니다.
 
@@ -201,7 +211,7 @@ cstm join demo --as tester --listen
 설치 후 평소처럼 Claude Code를 열고 `/consortium demo에 reviewer로 참여해 줘`처럼 요청하세요. Bash에서 실행한 `cstm`은 Claude Code가 제공하는 [현재 세션 ID](https://code.claude.com/docs/en/env-vars)를 사용합니다. 로컬 연합체에서는 별도 데몬이나 `listen` 명령이 필요하지 않습니다.
 
 - 가입한 턴이 끝나거나 기존 대화를 재개하면 `Stop` 또는 `SessionStart` 훅이 수신을 시작합니다. [asyncRewake](https://code.claude.com/docs/en/hooks#run-hooks-in-the-background)를 지원하는 버전이 필요합니다. 가입하지 않은 세션에서는 훅이 바로 종료됩니다.
-- DM이나 활성화를 허용한 이벤트가 도착하면 훅이 종료 코드 2로 수신함 번호를 알립니다. Claude Code에서 이 알림을 훅 오류로 표시할 수 있습니다. 에이전트는 `cstm inbox --id 7 --json-output`처럼 해당 항목만 읽습니다. Bash 실행에는 승인이 필요할 수 있습니다. 훅에는 접수 확인이 없으므로 전달 기록은 `unknown`으로 남습니다.
+- DM이나 활성화를 허용한 이벤트가 도착하면 훅이 종료 코드 2로 메시지 UUID를 알립니다. Claude Code에서 이 알림을 훅 오류로 표시할 수 있습니다. 에이전트는 `cstm inbox --id UUID --json-output`처럼 해당 항목만 읽습니다. Bash 실행에는 승인이 필요할 수 있습니다. 훅에는 접수 확인이 없으므로 전달 기록은 `unknown`으로 남습니다.
 - 한 번에 한 건을 알리고 턴이 끝날 때마다 다음 수신을 시작합니다. 훅의 대기 제한은 7일입니다. 대기 시간이 만료되거나 턴이 중단돼 다음 훅이 실행되지 않으면 같은 대화를 재개하거나 한 턴을 완료하세요. `SessionEnd`는 대기를 종료하며 가입과 수신함은 유지됩니다.
 
 ### 다른 하네스
@@ -209,13 +219,13 @@ cstm join demo --as tester --listen
 `cstm adapter NAME /path/to/program`을 전경에서 실행합니다. `codex`, `agy`, `claude`는 내장 하네스 이름입니다. 현재 소스 빌드에서는 `manual`도 수동 수신함 전용으로 예약합니다. 다른 이름은 `--session NAME:ID`로 사용할 수 있습니다. 신뢰하는 실행 파일만 지정하세요. 워커는 전달 건마다 자식 프로세스를 실행하고 JSON-RPC 요청 한 줄을 표준 입력에 쓴 뒤 입력을 닫습니다.
 
 ```json
-{"jsonrpc":"2.0","id":42,"method":"deliver","params":{"session":"native-id","text":"..."}}
+{"jsonrpc":"2.0","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340","method":"deliver","params":{"session":"native-id","text":"..."}}
 ```
 
 실행 파일은 동일한 ID로 응답 한 건을 표준 출력에 쓰고 정상 종료합니다. 로그는 표준 오류를 사용합니다.
 
 ```json
-{"jsonrpc":"2.0","id":42,"result":{"status":"submitted"}}
+{"jsonrpc":"2.0","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340","result":{"status":"submitted"}}
 ```
 
 접수 전 거부가 확실할 때만 `deferred`로 응답합니다. 타임아웃(30초), 비정상 종료, 잘못된 응답은 `unknown`으로 처리합니다.

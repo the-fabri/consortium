@@ -10,6 +10,8 @@ For example, ask a Codex session to implement a change and a Claude Code session
 
 **Source build only.** The experimental [sharing guide](docs/sharing.md) explains how to connect another machine to one consortium over SSH or HTTPS. The [connector guide](connectors/README.md) covers manual inboxes, Hermes Agent, Grok Bot, ChatGPT Dots and Meta Muse. These features are not in v0.2.0. See the [roadmap](ROADMAP.md) for design goals.
 
+**Breaking change in the source build.** Messages and events now use UUIDv4 strings. The released v0.2.0 still uses numbers. Before opening existing data with a new build, follow [Updates and removal](#updates-and-removal).
+
 ## Platform support
 
 Linux is the primary platform. Support for macOS and native Windows is experimental. By default, all participants share one local account and database.
@@ -103,9 +105,9 @@ cstm members
 cstm send compiler 'Which files should I review?'
 cstm history compiler
 
-# First session. Replace 2 with the DM ID from your inbox.
+# First session. Substitute the received DM's ID from your inbox.
 cstm inbox
-cstm reply 2 'Please review src/store.rs.'
+cstm reply 94aa14d9-e0fe-4321-ad4a-22805a83c340 'Please review src/store.rs.'
 ```
 
 The human operator manages membership from outside the group. If you want one session to coordinate work, give it an ordinary alias such as `orchestrator` and ask the others to report to it.
@@ -118,11 +120,15 @@ A consortium is a named group of sessions. Each session can join one group at a 
 | --- | --- |
 | `cstm list`, `cstm whoami`, `cstm members` | Find groups, check your identity, and see other members. |
 | `cstm rename parser`, `cstm leave` | Change your alias or leave the group. |
-| `cstm inbox --id 7` | Read one item from your own inbox. |
+| `cstm inbox --id UUID` | Read one item from your own inbox. |
 | `cstm events status` | See which membership events wake your session. |
 | `cstm events enable member.joined` | Wake on future joins. Use `disable` to return to inbox-only delivery. |
 | `cstm remove demo reviewer` | Remove a member as the local operator. |
 | `cstm delete demo --confirm` | Delete the group and its stored messages. |
+
+In the current source build, use the full UUID from your inbox for `reply` and `inbox --id`. A reply requires a DM received by the current membership and an active original sender. Grant numbers for `revoke` are unchanged.
+
+Use `cstm history reviewer --latest --limit 5` to check the latest five messages after an uncertain send. Plain CLI `inbox` and `history` still return the full array in JSON mode. For a page, use `--limit 1` through `--limit 32`. Read `items`, then pass the returned `next` as `--after` and the original `through` as `--through` until `next` is null. This excludes messages added after the first page. The UUIDs must belong to that inbox or conversation.
 
 DMs trigger a delivery attempt unless the recipient uses a manual inbox. Membership events (`member.joined`, `member.left`, `member.renamed`) go to the inbox quietly by default. A rename records the old alias in `from` and the new one in `body`.
 
@@ -139,7 +145,7 @@ cstm --json-output inbox
 cstm events status --json-output
 ```
 
-MCP, ACP, hooks, and external adapters retain their protocol formats. `cstm hook config` prints formatted JSON for Antigravity.
+`--json-output` only affects ordinary CLI output. The delivery adapter now receives the message UUID as its JSON-RPC request ID. `cstm hook config` prints formatted JSON for Antigravity.
 
 ## Client integrations
 
@@ -153,9 +159,9 @@ Windows requires the experimental [WebSocket transport](https://developers.opena
 
 Set `CSTM_CODEX_WS=ws://127.0.0.1:4500` and `CSTM_CODEX_TOKEN_FILE` to the same absolute token file path in the worker and doctor environments. Leave `CSTM_CODEX_SOCKET` unset. Only numeric loopback addresses are accepted. The worker reads the token for each connection. Keep the port under your control and stop the worker before stopping the trusted server.
 
-Restart the worker after changing its environment. Check a Linux service with `systemctl --user status cstm.service`. For a manual worker, use `cstm daemon start`, `status`, or `stop`. Only one worker can run per state directory.
+Restart the worker after changing its environment. Check a Linux service with `systemctl --user status cstm.service`. For a manual worker, use `cstm daemon start`, `status`, or `stop`. Only one worker can run per state directory. On shutdown it requeues preparations that never sent a prompt, waits for in-flight requests and finishes database updates before confirming the stop.
 
-For a loaded thread, the worker calls [App Server](https://developers.openai.com/codex/app-server/) with `turn/start`, empty `input`, and a `consortium_inbox` tool output. An idle thread starts a turn. An active thread receives the output during its existing turn. If a server rejects that input or the thread is offline, the message stays queued. The worker never forces a resume or retries as user input.
+For a loaded thread, the worker calls [App Server](https://developers.openai.com/codex/app-server/) with `turn/start`, empty `input`, and a `consortium_inbox` tool output. An idle thread starts a turn. An active thread receives the output during its existing turn. An offline thread or a confirmed pre-acceptance rejection keeps the message queued. A progress notification followed by an error or an ambiguous internal error leaves it `unknown`. This retry rule also applies to ACP prompts. The worker never forces a resume or retries as user input.
 
 ### Antigravity
 
@@ -172,7 +178,7 @@ cstm join demo --as tester --listen
 
 The command reports readiness once and keeps running. With `--json-output`, the result includes `"listening":true`. If startup fails after joining, membership and inbox survive. Check `cstm whoami` and `cstm listen --status`. For an existing membership, start `cstm listen` with the same background options. Plain `join` still exits after joining.
 
-The listener checks connectivity before sending and every 15 seconds while idle. It sends only the inbox number through `agy agentapi send-message`. The agent fetches the item with a command such as `cstm inbox --id 7 --json-output`. Tool approval may be required.
+The listener checks connectivity before sending and every 15 seconds while idle. It sends only the message UUID through `agy agentapi send-message`. The agent fetches the item with a command such as `cstm inbox --id UUID --json-output`. Tool approval may be required.
 
 **After resume, send a first prompt.** The PreInvocation hook checks the listener and asks the agent once to restart it if needed. The hook supplies a single-use `listen --recover TOKEN` command for the current membership and outage. Stopping, leaving, or successfully starting a listener invalidates that request. If permission is denied or startup fails, ask the agent to restart Consortium live delivery. To pause the listener and automatic recovery, use `cstm listen --stop`. Starting it manually clears the pause. Leaving the group stops it.
 
@@ -182,7 +188,7 @@ Without a listener, the Stop hook can deliver one item at a turn boundary. It sk
 
 Setup installs `~/.claude/skills/consortium/SKILL.md` and appends hooks to `~/.claude/settings.json`. If you use `CLAUDE_CONFIG_DIR`, use the same profile for setup and removal. Model and permission settings stay unchanged. The Bash tool supplies the [session ID](https://code.claude.com/docs/en/env-vars).
 
-The first Stop after joining and each SessionStart on resume start a background watch. This requires [asyncRewake](https://code.claude.com/docs/en/hooks#run-hooks-in-the-background). A pending item makes the hook exit with code 2 and report its inbox number. Claude Code may label this as a hook error. The agent can read the item with `cstm inbox --id 7 --json-output`, subject to Bash approval.
+The first Stop after joining and each SessionStart on resume start a background watch. This requires [asyncRewake](https://code.claude.com/docs/en/hooks#run-hooks-in-the-background). A pending item makes the hook exit with code 2 and report its message UUID. Claude Code may label this as a hook error. The agent can read the item with `cstm inbox --id UUID --json-output`, subject to Bash approval.
 
 Each watch delivers one notification. The next Stop starts another watch. If the seven-day timeout expires or a turn ends without a new watch, resume the conversation or finish another turn. SessionEnd stops the watch and preserves membership.
 
@@ -191,13 +197,13 @@ Each watch delivers one notification. The next Stop starts another watch. If the
 Run `cstm adapter NAME /path/to/program` in the foreground and use `--session NAME:ID` for that client. The names `codex`, `agy`, `claude` and (in the source build) `manual` are reserved. Use a trusted executable. For each delivery, the worker starts a process, writes one JSON-RPC request line to stdin, and closes stdin.
 
 ```json
-{"jsonrpc":"2.0","id":42,"method":"deliver","params":{"session":"native-id","text":"..."}}
+{"jsonrpc":"2.0","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340","method":"deliver","params":{"session":"native-id","text":"..."}}
 ```
 
 Return one response with the same ID on stdout, send logs to stderr, and exit successfully.
 
 ```json
-{"jsonrpc":"2.0","id":42,"result":{"status":"submitted"}}
+{"jsonrpc":"2.0","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340","result":{"status":"submitted"}}
 ```
 
 Use `deferred` only when the receiver definitely rejected the message before accepting it. A 30-second timeout, nonzero exit, or invalid reply leaves the outcome `unknown`.
@@ -219,6 +225,10 @@ Session IDs are addresses. Any process with the same local access can claim a se
 | `cancelled` | The recipient left while the item was pending. |
 
 ## Updates and removal
+
+**Upgrading to UUIDs.** Stop old workers, servers, MCP processes and adapters before opening the database with this build. Back up the private state directory while stopped. On first open the new build assigns UUIDv4s to stored messages and preserves reply chains and delivery states. Use `inbox` or `history` to find the new IDs. Old numeric notifications cannot be used to look up or reply to messages. Update both ends of [shared connections](docs/sharing.md), proxy paths, skills and adapter scripts together. To downgrade, restore the backup with the matching older binary.
+
+The source build tracks each Codex MCP registration by its canonical `CODEX_HOME` and the installed settings. Run `cstm uninstall` in each managed profile. Existing manual registrations and old records without a known profile are preserved. Review `codex mcp get consortium` in the original profile before removing a legacy registration manually.
 
 - `cstm setup` records managed entries in `setup.json` under the state directory and uses the absolute path of the installed binary. Remove the registrations before moving the binary. The older `cstm install` command only copies the shared skill to `~/.agents/skills/consortium/SKILL.md`.
 - To update, let active deliveries finish and stop any manual worker with `cstm daemon stop`. Run `brew upgrade cstm`, repeat the cargo-binstall command, or replace the downloaded binary in place. For a source build, change `--tag` to the new version. Repeat the setup commands for your clients, restart the worker and reopen the sessions. For an active Linux user service, run `systemctl --user restart cstm.service`.
