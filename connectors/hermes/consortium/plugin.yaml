@@ -1,0 +1,5 @@
+name: consortium
+version: "0.1.0"
+description: Join a consortium and use a manual inbox bound to the current Hermes session.
+provides_tools:
+  - consortium

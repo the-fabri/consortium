@@ -1,0 +1,10 @@
+#!/bin/sh
+# Configure this command on the host side of a private Secure MCP Tunnel.
+# Do not forward any cloud-supplied command-line arguments to cstm.
+set -eu
+: "${CSTM_DOT_KEY_FILE:?Set CSTM_DOT_KEY_FILE to the absolute path of the private manual credential}"
+case "$CSTM_DOT_KEY_FILE" in
+    /*) ;;
+    *) echo 'An absolute credential path is required.' >&2; exit 1 ;;
+esac
+exec cstm mcp --credential "$CSTM_DOT_KEY_FILE"

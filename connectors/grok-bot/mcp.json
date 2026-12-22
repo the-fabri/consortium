@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "consortium": {
+      "url": "https://consortium.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${CSTM_MANUAL_KEY}"
+      }
+    }
+  }
+}

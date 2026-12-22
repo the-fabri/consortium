@@ -1,0 +1,290 @@
+"""Run on POSIX after cargo build. No vendor login, tunnel or browser required."""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
+
+ROOT = Path(__file__).resolve().parents[1]
+CONNECTORS = ROOT / "connectors"
+BIN = ROOT / "target" / "debug" / "cstm"
+
+
+def cli(*args):
+    output = subprocess.check_output([BIN, "--json-output", *args], timeout=10)
+    return json.loads(output)
+
+
+def credential(name):
+    path = Path(os.environ["CSTM_HOME"]) / name
+    grant = cli("share", "demo", "--manual", "--out", path)
+    assert path.read_text().strip() not in json.dumps(grant)
+    return path, grant["id"]
+
+
+def rpc(method, params):
+    return {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+
+
+def tool(**args):
+    return rpc("tools/call", {"name": "consortium", "arguments": args})
+
+
+def read_result(response):
+    result = response["result"]
+    assert not result["isError"], result
+    return json.loads(result["content"][0]["text"])
+
+
+def adapter_check(api):
+    """Use the original delivery protocol with a bound MCP session on the client."""
+
+    def bound(sid, req):
+        data = subprocess.check_output(
+            [BIN, "mcp", "--bind", "example:" + sid],
+            input=json.dumps(req) + "\n",
+            text=True,
+            timeout=10,
+        )
+        return json.loads(data)
+
+    schema = bound("one", rpc("tools/list", {}))["result"]["tools"][0]["inputSchema"]
+    actions = schema["properties"]["action"]["enum"]
+    assert "events" in actions and "create" not in actions
+    for sid in ("one", "two"):
+        read_result(bound(sid, tool(action="join", name="lab", alias="worker-" + sid)))
+    message = api(action="send", alias="worker-two", body="wake only two")
+    assert cli("sync", "lab")["imported"] == 1
+    program = Path(os.environ["CSTM_HOME"]) / "example"
+    program.write_text(
+        """#!/usr/bin/env python3
+import json, pathlib, sys
+req = json.load(sys.stdin)
+with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
+    print(json.dumps(req), file=log)
+print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"status": "submitted"}}))
+"""
+    )
+    program.chmod(0o700)
+    with subprocess.Popen([BIN, "adapter", "example", program]) as worker:
+        try:
+            until = time.monotonic() + 10
+            while time.monotonic() < until:
+                assert worker.poll() is None
+                cli("sync", "lab")
+                if (
+                    api(action="history", alias="worker-two")[-1]["state"]
+                    == "submitted"
+                ):
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("missing adapter receipt")
+        finally:
+            worker.terminate()
+    (line,) = program.with_suffix(".log").read_text().splitlines()
+    delivery = json.loads(line)
+    assert delivery["id"] == message["id"] and delivery["method"] == "deliver"
+    assert delivery["params"]["session"] == "two"
+    assert "wake only two" in delivery["params"]["text"]
+    reply = tool(action="reply", id=message["id"], body="got it")
+    assert bound("one", reply)["result"]["isError"]
+    read_result(bound("two", reply))
+    assert api(action="history", alias="worker-two")[-1]["reply_to"] == message["id"]
+
+
+def check(url):
+    def post(path, auth, data, *, extra=None, status=200):
+        request = Request(
+            url + path,
+            json.dumps(data).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": auth,
+                **(extra or {}),
+            },
+        )
+        try:
+            response = build_opener(ProxyHandler({})).open(request, timeout=5)
+        except HTTPError as error:
+            response = error
+        with response:
+            assert response.status == status, response.status
+            body = response.read()
+            return json.loads(body) if body and status == 200 else None
+
+    # Exercise the configured transport, substituting only the server origin.
+    grok, _ = credential("grok")
+    sample = json.loads((CONNECTORS / "grok-bot/mcp.json").read_text())
+    server = sample["mcpServers"]["consortium"]
+    secret = grok.read_text().strip()
+    header = server["headers"]["Authorization"].replace("${CSTM_MANUAL_KEY}", secret)
+    path = server["url"].removeprefix("https://consortium.example.com")
+    init = rpc(
+        "initialize",
+        {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        },
+    )
+    post(path, "", init, status=401)
+    post(path, header, init, extra={"Origin": "https://example.org"}, status=403)
+    post(path, header, init, extra={"MCP-Protocol-Version": "invalid"}, status=400)
+    assert post(path, header, init)["result"]["protocolVersion"] == "2025-11-25"
+    ready = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    post(path, header, ready, status=202)
+    tools = post(path, header, rpc("tools/list", {}))["result"]["tools"]
+    schema = tools[0]["inputSchema"]["properties"]
+    assert "session" not in schema and "create" not in schema["action"]["enum"]
+    assert "event" not in schema and "events" not in schema["action"]["enum"]
+    assert (
+        read_result(post(path, header, tool(action="join", name="demo", alias="grok")))[
+            "alias"
+        ]
+        == "grok"
+    )
+
+    # One separate manual grant per hosted integration.
+    muse, _ = credential("muse")
+    spec = json.loads((CONNECTORS / "muse/openapi.json").read_text())
+    (route,) = spec["paths"]
+    assert spec["components"]["securitySchemes"]["manualInbox"]["scheme"] == "bearer"
+    content = spec["paths"][route]["post"]["requestBody"]["content"]
+    fields = content["application/json"]["schema"]["properties"]
+    assert set(fields) == set(schema)
+    assert fields["action"] == schema["action"]
+
+    def api(**args):
+        return post(route, "Bearer " + muse.read_text().strip(), args)
+
+    api(action="join", name="demo", alias="muse")
+    post(route, "Bearer " + muse.read_text().strip(), {"action": "events"}, status=400)
+    assert post(path, header, tool(action="events"))["result"]["isError"]
+    message = api(action="send", alias="grok", body="hello")
+    assert message["state"] == "manual"
+    (item,) = read_result(post(path, header, tool(action="inbox", id=message["id"])))
+    assert item["body"] == "hello"
+    read_result(post(path, header, tool(action="reply", id=item["id"], body="review")))
+    assert api(action="history", alias="grok")[-1]["reply_to"] == item["id"]
+
+    # Launch the private tunnel's local command only. Revoke while it is open.
+    dot, grant = credential("dot")
+    with subprocess.Popen(
+        [CONNECTORS / "dots/consortium-stdio"],
+        env={**os.environ, "CSTM_DOT_KEY_FILE": str(dot)},
+        text=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
+
+        def send(data):
+            child.stdin.write(json.dumps(data) + "\n")
+            child.stdin.flush()
+            return json.loads(child.stdout.readline())
+
+        send(init)
+        assert send(rpc("tools/list", {}))["result"]["tools"] == tools
+        assert (
+            read_result(send(tool(action="join", name="demo", alias="dot")))["alias"]
+            == "dot"
+        )
+        api(action="send", alias="dot", body="for dot")
+        assert read_result(send(tool(action="inbox")))[-1]["body"] == "for dot"
+        cli("revoke", "demo", str(grant))
+        out, err = child.communicate(json.dumps(tool(action="inbox")) + "\n", timeout=5)
+        assert not out and child.returncode != 0 and "revoked" in err
+
+    # Simulate Hermes' register_tool and handler context, not a model response.
+    spec = importlib.util.spec_from_file_location(
+        "consortium", CONNECTORS / "hermes/consortium/__init__.py"
+    )
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+
+    class Context:
+        def register_tool(self, *, name, toolset, handler, schema):
+            assert name == toolset == schema["name"] == "consortium"
+            assert schema["parameters"] == tools[0]["inputSchema"]
+            self.handler = handler
+
+    ctx = Context()
+    profile = "primary"
+    constants = SimpleNamespace(hermes_home_key=lambda: profile)
+    with patch.dict(sys.modules, {"hermes_constants": constants}):
+        plugin.register(ctx)
+    assert "error" in json.loads(ctx.handler({"action": "whoami"}))
+
+    def hermes(sid, **args):
+        return json.loads(ctx.handler(args, session_id=sid, task_id="same"))
+
+    for sid in ("first", "second"):
+        assert hermes(sid, action="join", name="demo", alias=sid)["alias"] == sid
+    api(action="send", alias="second", body="only for second")
+    assert not any(
+        m["kind"] == "dm" for m in hermes("first", action="inbox", session="second")
+    )
+    profile = "alternate"
+    assert "error" in hermes("second", action="inbox")
+    profile = "primary"
+    item = hermes("second", action="inbox")[-1]
+    assert item["body"] == "only for second"
+    hermes("second", action="reply", id=item["id"], body="received")
+    assert api(action="history", alias="second")[-1]["body"] == "received"
+    assert "error" in hermes("first", action="create", name="unauthorized")
+
+    # The operator registers the connection. Tools join by the client-side name.
+    invite = Path(os.environ["CSTM_HOME"]) / "invite"
+    cli("share", "demo", "--out", invite)
+    with patch.dict(os.environ, {"CSTM_HOME": str(invite.parent.parent / "client")}):
+        cli("connect", "lab", "--server", url, "--invite", invite)
+        assert hermes("third", action="list") == [{"name": "lab", "location": "remote"}]
+        hermes("third", action="join", name="lab", alias="third")
+        assert hermes("third", action="whoami")["consortium"] == "lab"
+        sent = api(action="send", alias="third", body="remote manual")
+        assert sent["state"] == "manual"
+        assert hermes("third", action="inbox")[-1]["id"] == sent["id"]
+        hermes("third", action="reply", id=sent["id"], body="remote reply")
+        assert api(action="history", alias="third")[-1]["reply_to"] == sent["id"]
+        adapter_check(api)
+        cli("disconnect", "lab")
+    print(
+        "Grok Bot HTTP, Muse API, Dots stdio, Hermes and remote delivery adapter passed"
+    )
+
+
+if __name__ == "__main__":
+    if not BIN.is_file():
+        raise SystemExit("Run cargo build --locked first")
+    with (
+        tempfile.TemporaryDirectory() as root,
+        patch.dict(
+            os.environ,
+            {
+                "CSTM_HOME": str(Path(root) / "state"),
+                "HOME": root,
+                "HERMES_HOME": str(Path(root) / "hermes"),
+                "PATH": str(BIN.parent) + os.pathsep + os.environ["PATH"],
+            },
+        ),
+    ):
+        cli("create", "demo")
+        with subprocess.Popen(
+            [BIN, "serve", "--listen", "127.0.0.1:0", "--json-output"],
+            text=True,
+            stdout=subprocess.PIPE,
+        ) as server:
+            try:
+                check(json.loads(server.stdout.readline())["listening"])
+            finally:
+                server.terminate()
