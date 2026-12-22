@@ -32,18 +32,23 @@ CREATE TABLE IF NOT EXISTS claude_watch(
 );
 CREATE TABLE IF NOT EXISTS messages(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT NOT NULL,
     sender INTEGER NOT NULL REFERENCES members ON DELETE CASCADE,
     recipient INTEGER NOT NULL REFERENCES members ON DELETE CASCADE,
     author TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
-    parent INTEGER, state TEXT NOT NULL, due INTEGER NOT NULL DEFAULT 0,
+    reply_to TEXT, state TEXT NOT NULL, due INTEGER NOT NULL DEFAULT 0,
+    offered INTEGER NOT NULL DEFAULT 0,
     created INTEGER NOT NULL DEFAULT(unixepoch())
 );
+-- A loopback client can cache the same UUID as its host in this DB.
+CREATE UNIQUE INDEX IF NOT EXISTS hosted_uuid ON messages(uuid) WHERE sender<>recipient;
+CREATE UNIQUE INDEX IF NOT EXISTS received_uuid ON messages(recipient,uuid);
 CREATE INDEX IF NOT EXISTS inbox ON messages(recipient,state,id);
 CREATE INDEX IF NOT EXISTS ready ON messages(state,due);
 CREATE VIEW IF NOT EXISTS entries AS
-SELECT id,sender,recipient,kind,state,due,
-    json_object('id',id,'from',author,'to',target,'kind',kind,'body',body,
-                'reply_to',parent,'state',state,'created',created) AS payload
+SELECT id,uuid,sender,recipient,kind,state,due,
+    json_object('id',uuid,'from',author,'to',target,'kind',kind,'body',body,
+                'reply_to',reply_to,'state',state,'created',created) AS payload
 FROM messages;
 
 -- The host stores only credential digests. A grant belongs to exactly one
@@ -57,6 +62,13 @@ CREATE TABLE IF NOT EXISTS grants(
     created INTEGER NOT NULL DEFAULT(unixepoch())
 );
 CREATE INDEX IF NOT EXISTS room_grants ON grants(room);
+-- A cancellation may reach the host before a delayed join. A handle closed
+-- without a membership must stay closed until the grant is retired.
+CREATE TABLE IF NOT EXISTS cancelled_joins(
+    grant_id INTEGER NOT NULL REFERENCES grants ON DELETE CASCADE,
+    handle TEXT NOT NULL,
+    PRIMARY KEY(grant_id,handle)
+);
 
 -- On a connecting machine, reserve a name in the same namespace as local
 -- rooms. The host owns the roster, inbox and message IDs. Local memberships
@@ -70,15 +82,29 @@ CREATE TABLE IF NOT EXISTS bindings(
     member INTEGER PRIMARY KEY REFERENCES members ON DELETE CASCADE,
     handle TEXT NOT NULL UNIQUE,
     requested TEXT NOT NULL,
+    -- Zero once confirmed. Count attempts so a later rejection cannot
+    -- release a reservation while a different response may have been lost.
     joining INTEGER NOT NULL DEFAULT 1
 );
+-- Quiesce workers before taking a final receipt snapshot. A failed departure
+-- can be retried or resolved by an explicit sync without holding a DB lock.
+CREATE TABLE IF NOT EXISTS departures(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    member INTEGER NOT NULL UNIQUE REFERENCES bindings(member) ON DELETE CASCADE
+);
+-- Exclude unconfirmed joins from harness hooks and live workers. Their
+-- unique session reservation remains in members until the host resolves it.
+CREATE VIEW IF NOT EXISTS participants AS
+SELECT m.* FROM members m WHERE m.active
+ AND NOT EXISTS(SELECT 1 FROM bindings b WHERE b.member=m.id AND b.joining)
+ AND NOT EXISTS(SELECT 1 FROM departures d WHERE d.member=m.id);
 -- A host may offer the same pending message until it receives a receipt.
 -- Keep the uniqueness check durable across restarts and lost responses.
 CREATE TABLE IF NOT EXISTS inbound(
     local_id INTEGER PRIMARY KEY REFERENCES messages ON DELETE CASCADE,
     member INTEGER NOT NULL REFERENCES members ON DELETE CASCADE,
-    host_id INTEGER NOT NULL,
     reported INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(member,host_id)
+    -- Unacknowledged v1 imports must be reconciled before workers use them.
+    legacy_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS outstanding ON inbound(member,local_id) WHERE NOT reported;

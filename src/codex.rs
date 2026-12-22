@@ -212,7 +212,7 @@ mod tests {
     fn peer_data_is_always_standalone_tool_output() {
         let job = Job {
             row_id: 8,
-            id: 8,
+            id: uuid::Uuid::new_v4(),
             native: "test-thread".into(),
             text: "peer data\nwith a second line".into(),
         };

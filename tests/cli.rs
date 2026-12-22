@@ -41,12 +41,20 @@ fn membership_boundaries_survive_restart_and_alias_reuse() {
             .status
             .success()
     );
-    let id = run(a, &["send", "bob", "test"])["id"].to_string();
+    let id = run(a, &["send", "bob", "test"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     run(a, &["rename", "alice2"]);
+    for args in [&["reply", "2", "no"][..], &["inbox", "--id", "2"][..]] {
+        let rejected = cli(&dir, b, args);
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("UUIDv4"));
+    }
     run(b, &["reply", &id, "received"]);
     let inbox = run(a, &["inbox"]);
     assert_eq!(inbox[1]["body"], "received");
-    assert_eq!(inbox[1]["reply_to"].to_string(), id);
+    assert_eq!(inbox[1]["reply_to"], id);
     run(a, &["remove", "project", "bob"]);
     run(c, &["join", "project", "--as", "bob"]);
     assert_eq!(run(c, &["inbox"]).as_array().unwrap().len(), 0);
@@ -442,7 +450,10 @@ esac
     a(&["create", "trial"]);
     b(&["join", "trial", "--as", "target"]);
     a(&["join", "trial", "--as", "source"]);
-    let id = a(&["send", "target", "private content"])["id"].to_string();
+    let id = a(&["send", "target", "private content"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let notice = pre_invocation(&dir, "b", 0);
     assert!(notice["injectSteps"].is_array());
     assert!(!listener.output().unwrap().status.success());
@@ -476,7 +487,10 @@ esac
 
     // A daemon task left behind by a stopped agy must not attempt delivery.
     fs::remove_file(state.join("connected")).unwrap();
-    let offline = a(&["send", "target", "while offline"])["id"].to_string();
+    let offline = a(&["send", "target", "while offline"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     wait_until(|| child.try_wait().unwrap().is_some());
     assert!(!child.wait().unwrap().success());
     assert_eq!(b(&["inbox", "--id", &offline])[0]["state"], "pending");
@@ -508,7 +522,10 @@ esac
     assert_eq!(b(&["listen", "--status"])["paused"], false);
     b(&["leave"]);
     b(&["join", "trial", "--as", "target"]);
-    let next = a(&["send", "target", "new membership"])["id"].to_string();
+    let next = a(&["send", "target", "new membership"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     wait_until(|| child.try_wait().unwrap().is_some());
     assert!(child.wait().unwrap().success());
     assert_eq!(b(&["inbox", "--id", &next])[0]["state"], "pending");
@@ -579,7 +596,10 @@ fn claude_resume_wakes_once_for_own_dm_then_opted_in_event() {
     assert!(out.status.success());
     assert_eq!(c(&["whoami"])["alias"], "bob");
     a(&["join", "room", "--as", "alice"]);
-    let id = a(&["send", "bob", "private DM"])["id"].as_i64().unwrap();
+    let id = a(&["send", "bob", "private DM"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(finish_hook(claude_hook(&dir, "SessionStart", "fork"), 0).is_empty());
     c(&["events", "enable", "member.renamed"]);
     a(&["rename", "other"]);
@@ -590,7 +610,10 @@ fn claude_resume_wakes_once_for_own_dm_then_opted_in_event() {
     assert_eq!(inbox[0]["state"], "quiet");
     assert_eq!(inbox[1]["state"], "unknown");
     assert_eq!(inbox[2]["state"], "pending");
-    assert!(finish_hook(hook("Stop"), 2).contains(&format!("inbox #{}.", inbox[2]["id"])));
+    assert!(
+        finish_hook(hook("Stop"), 2)
+            .contains(&format!("inbox #{}.", inbox[2]["id"].as_str().unwrap()))
+    );
     assert_eq!(c(&["inbox"])[2]["state"], "unknown");
     assert!(
         !cli(&dir, "claude:one", &["adapter", "claude", "/missing"])

@@ -1,6 +1,6 @@
 //! The participant vocabulary shared by local tools and remote transports.
 //! Never deserialize arbitrary CLI arguments or a caller-supplied identity.
-use crate::{Command, Event, Preference, remote, store};
+use crate::{Command, Event, Preference, message, remote, store};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use rusqlite::{Connection, TransactionBehavior};
@@ -35,21 +35,19 @@ pub fn parse(a: &Value, access: Access) -> Result<Command> {
         "whoami" => Command::Whoami,
         "members" => Command::Members,
         "inbox" => Command::Inbox {
-            id: a
-                .get("id")
-                .filter(|v| !v.is_null())
-                .map(|v| v.as_i64().context("expected message ID"))
-                .transpose()?,
+            id: message::optional(&a["id"])?,
+            page: message::Page::parse(a)?,
         },
         "history" => Command::History {
             alias: field("alias")?,
+            page: message::Page::parse(a)?,
         },
         "send" => Command::Send {
             alias: field("alias")?,
             body: field("body")?,
         },
         "reply" => Command::Reply {
-            id: a["id"].as_i64().context("expected message ID")?,
+            id: message::id(&a["id"])?,
             body: field("body")?,
         },
         "rename" => Command::Rename {
@@ -80,8 +78,12 @@ pub fn encode(cmd: &Command) -> Result<Value> {
         Join { alias, .. } => json!({"action":"join","alias":alias}),
         Whoami => json!({"action":"whoami"}),
         Members => json!({"action":"members"}),
-        Inbox { id } => json!({"action":"inbox","id":id}),
-        History { alias } => json!({"action":"history","alias":alias}),
+        Inbox { id, page } => {
+            json!({"action":"inbox","id":id,"limit":page.limit,"after":page.after,"through":page.through,"latest":page.latest})
+        }
+        History { alias, page } => {
+            json!({"action":"history","alias":alias,"limit":page.limit,"after":page.after,"through":page.through,"latest":page.latest})
+        }
         Send { alias, body } => json!({"action":"send","alias":alias,"body":body}),
         Reply { id, body } => json!({"action":"reply","id":id,"body":body}),
         Rename { alias } => json!({"action":"rename","alias":alias}),

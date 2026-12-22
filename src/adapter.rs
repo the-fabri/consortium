@@ -39,7 +39,7 @@ async fn deliver(path: &Path, job: &Job) -> Outcome {
         return Outcome::Unknown;
     };
     if !output.status.success()
-        || response["id"] != job.id
+        || response["id"] != request["id"]
         || response["jsonrpc"] != "2.0"
         || response.get("error").is_some()
     {

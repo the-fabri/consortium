@@ -112,6 +112,14 @@ impl Grant {
         format!("@{}:{handle}", self.id)
     }
 
+    pub(super) fn cancel_missing(&self, db: &Connection, handle: &str) -> Result<()> {
+        db.execute(
+            "INSERT OR IGNORE INTO cancelled_joins(grant_id,handle) VALUES(?,?)",
+            params![self.id, handle],
+        )?;
+        Ok(())
+    }
+
     fn participant(
         &self,
         db: &Transaction<'_>,
@@ -132,6 +140,8 @@ impl Grant {
         if let Command::Join { name, alias, .. } = &cmd {
             ensure!(*name == self.room, "unknown consortium");
             if self.kind == "machine" {
+                ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM cancelled_joins WHERE grant_id=? AND handle=?)",
+                    params![self.id,handle],|r|r.get::<_,bool>(0))?,"membership unavailable");
                 // A join response may have been lost. Never resurrect a
                 // membership that was subsequently removed or left.
                 if let Some((previous, old, active)) = db
@@ -189,6 +199,7 @@ impl Grant {
         ensure!(self.kind == "machine", "expected a machine grant");
         match op {
             "disconnect" => {
+                sync::record_departure(db, self, None, req)?;
                 retire(db, &self.room, Some(self.id))?;
                 Ok(json!({"disconnected":true}))
             }
@@ -203,6 +214,15 @@ impl Grant {
                 let mut args = req["args"].clone();
                 if args["action"] == "join" {
                     args["name"] = json!(self.room);
+                }
+                if args["action"] == "leave" {
+                    sync::record_departure(db, self, Some(handle), req)?;
+                }
+                if matches!(args["action"].as_str(), Some("leave" | "whoami"))
+                    && store::membership(db, &self.address(handle))?.is_none()
+                {
+                    self.cancel_missing(db, handle)?;
+                    return Ok(json!({"inactive":true}));
                 }
                 self.participant(
                     db,
@@ -252,7 +272,7 @@ mod tests {
     #[test]
     fn failed_event_write_does_not_leave_a_partial_mcp_join() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("../schema.sql"))?;
+        store::initialize(&mut db)?;
         db.execute("INSERT INTO rooms VALUES('work')", [])?;
         store::insert_member(&db, "codex:one", "codex", "work", "sender")?;
         db.execute_batch(
@@ -283,7 +303,7 @@ mod tests {
     #[test]
     fn lost_join_or_receipt_responses_do_not_duplicate_or_resurrect_memberships() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("../schema.sql"))?;
+        store::initialize(&mut db)?;
         let tx = db.transaction()?;
         tx.execute("INSERT INTO rooms VALUES('work')", [])?;
         store::insert_member(&tx, "codex:one", "codex", "work", "sender")?;

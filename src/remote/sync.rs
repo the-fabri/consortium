@@ -2,12 +2,36 @@
 //! A client imports each (membership, host ID) once. Losing either HTTP
 //! response can repeat an offer or receipt, never the local delivery.
 use super::{client::Link, host::Grant, valid_key};
-use crate::store;
+use crate::{message, store};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const BATCH: usize = 16;
+
+// A v1 client can have one unconfirmed delivery per membership. Only compare
+// its old queue position with the current head, never accept a numeric lookup
+// or receipt. Identical messages sent in the same second are still distinct.
+fn prior_offer(handle: &str, row: i64) -> String {
+    format!("{:x}", Sha256::digest(format!("v1:{handle}:{row}")))
+}
+
+fn record(db: &Connection, member: i64, receipt: &Value, leaving: bool) -> Result<()> {
+    if receipt.is_null() {
+        return Ok(());
+    }
+    let id = message::id(&receipt["id"])?;
+    let state = receipt["state"]
+        .as_str()
+        .filter(|s| matches!(*s, "unknown" | "submitted") || (leaving && *s == "cancelled"))
+        .context("invalid receipt state")?;
+    db.execute(
+        "UPDATE messages SET state=? WHERE recipient=? AND uuid=? AND state='pending'",
+        params![state, member, id.to_string()],
+    )?;
+    Ok(())
+}
 
 pub(super) fn offer(db: &Connection, grant: &Grant, req: &Value) -> Result<Value> {
     let entries = req["entries"]
@@ -22,54 +46,55 @@ pub(super) fn offer(db: &Connection, grant: &Grant, req: &Value) -> Result<Value
             .context("invalid handle")?;
         let member = store::membership(db, &grant.address(handle))?;
         let Some(member) = member else {
+            if item["resolve"] == true {
+                grant.cancel_missing(db, handle)?;
+            }
             result.push(json!({"handle":handle,"active":false}));
             continue;
         };
-        if !item["receipt"].is_null() {
-            let receipt = &item["receipt"];
-            let id = receipt["id"].as_i64().context("invalid receipt ID")?;
-            let state = receipt["state"]
-                .as_str()
-                .filter(|s| matches!(*s, "unknown" | "submitted"))
-                .context("invalid receipt state")?;
-            db.execute(
-                "UPDATE messages SET state=? WHERE recipient=? AND id=? AND state='pending'",
-                params![state, member, id],
-            )?;
-        }
+        record(db, member, &item["receipt"], false)?;
         // Don't download the same body on every poll while the harness
         // is offline. Test the ID after selecting the head to preserve FIFO.
-        let head: Option<String> = db
+        let head: Option<(i64, String)> = db
             .query_row(
-                "SELECT payload FROM entries WHERE id=(
+                "SELECT id,payload FROM entries WHERE id=(
                 SELECT id FROM messages WHERE recipient=?1 AND state='pending' ORDER BY id LIMIT 1
-             ) AND id IS NOT ?2",
-                params![member, item["holding"].as_i64()],
-                |r| r.get(0),
+             ) AND uuid IS NOT ?2",
+                params![
+                    member,
+                    message::optional(&item["holding"])?.map(|id| id.to_string())
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let message = head
-            .map(|s| serde_json::from_str::<Value>(&s))
-            .transpose()?;
-        result.push(json!({"handle":handle,"active":true,"message":message}));
+        let mut response = json!({"handle":handle,"active":true});
+        if let Some((row, payload)) = head {
+            db.execute(
+                "UPDATE messages SET offered=1 WHERE id=? AND NOT offered",
+                [row],
+            )?;
+            if let Some(prior) = item["prior"].as_str() {
+                response["resume"] = json!(prior_offer(handle, row) == prior);
+            }
+            response["message"] = serde_json::from_str(&payload)?;
+        }
+        result.push(response);
     }
     Ok(json!({"entries":result}))
 }
 
 pub fn links(db: &Connection) -> Result<Vec<String>> {
     let mut q = db.prepare(
-        "SELECT DISTINCT l.room FROM links l JOIN members m ON l.room=m.room
-         JOIN bindings b ON b.member=m.id WHERE m.active AND NOT b.joining AND m.harness<>'manual'",
+        "SELECT DISTINCT l.room FROM links l JOIN participants m ON l.room=m.room
+         WHERE m.harness<>'manual'",
     )?;
     Ok(q.query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
 
 fn import(db: &Connection, member: i64, msg: &Value) -> Result<usize> {
-    let id = msg["id"]
-        .as_i64()
-        .filter(|i| *i > 0)
-        .context("invalid message ID")?;
+    let id = message::id(&msg["id"])?;
+    let parent = message::optional(&msg["reply_to"])?;
     let body = msg["body"]
         .as_str()
         .filter(|s| s.len() <= 65536)
@@ -90,80 +115,119 @@ fn import(db: &Connection, member: i64, msg: &Value) -> Result<usize> {
     let created = msg["created"].as_i64().context("missing creation date")?;
     // Local rows are private worker jobs. The sender lives only on the host.
     let n = db.execute(
-        "INSERT INTO messages(sender,recipient,author,target,kind,body,parent,state,created)
-       SELECT ?1,?1,?2,?3,?4,?5,?6,'pending',?7
-       WHERE NOT EXISTS(SELECT 1 FROM inbound WHERE member=?1 AND host_id=?8)",
+        "INSERT INTO messages(sender,recipient,author,target,kind,body,reply_to,state,created,uuid)
+       VALUES(?1,?1,?2,?3,?4,?5,?6,'pending',?7,?8)
+       ON CONFLICT(recipient,uuid) DO NOTHING",
         params![
             member,
             author,
             target,
             kind,
             body,
-            msg["reply_to"].as_i64(),
+            parent.map(|id| id.to_string()),
             created,
-            id
+            id.to_string()
         ],
     )?;
     if n == 1 {
         db.execute(
-            "INSERT INTO inbound(local_id,member,host_id) VALUES(?,?,?)",
-            params![db.last_insert_rowid(), member, id],
+            "INSERT INTO inbound(local_id,member) VALUES(?,?)",
+            params![db.last_insert_rowid(), member],
         )?;
     }
     Ok(n)
 }
 
 pub fn sync(name: &str) -> Result<Value> {
+    transfer(name, true, || false)
+}
+
+struct Binding {
+    member: i64,
+    handle: String,
+    joining: bool,
+    departure: Option<i64>,
+}
+
+impl Binding {
+    fn entry(&self, db: &Connection) -> Result<Value> {
+        let outstanding = db.query_row(
+            "SELECT m.uuid,m.state,i.legacy_id FROM inbound i JOIN messages m ON i.local_id=m.id
+             WHERE i.member=? AND NOT i.reported ORDER BY i.local_id LIMIT 1",
+            [self.member],
+            |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?)),
+        ).optional()?;
+        let mut entry = json!({"handle":self.handle});
+        if self.joining {
+            entry["resolve"] = json!(true);
+        }
+        if let Some((id, state, legacy)) = outstanding {
+            if let Some(row) = legacy {
+                entry["prior"] = json!(prior_offer(&self.handle, row));
+            } else if matches!(state.as_str(), "unknown" | "submitted") {
+                entry["receipt"] = json!({"id":id,"state":state});
+            } else {
+                entry["holding"] = json!(id);
+            }
+        }
+        Ok(entry)
+    }
+}
+
+// Only an explicit sync can settle a reservation. A periodic daemon poll
+// must not cancel a join while its first request is still on the way.
+fn transfer(name: &str, resolve: bool, stopping: impl Fn() -> bool) -> Result<Value> {
+    ensure!(!stopping(), "sync stopped");
     let mut db = store::open()?;
     let link = Link::load(&db, name)?;
     let bindings = {
         let mut q = db.prepare(
-            "SELECT m.id,b.handle FROM members m JOIN bindings b ON m.id=b.member
-                WHERE m.active AND m.room=? AND NOT b.joining ORDER BY m.id",
+            "SELECT m.id,b.handle,b.joining,d.id FROM members m JOIN bindings b ON m.id=b.member
+             LEFT JOIN departures d ON d.member=m.id
+             WHERE m.active AND m.room=? AND (? OR (NOT b.joining AND d.id IS NULL)) ORDER BY m.id",
         )?;
-        q.query_map([name], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        q.query_map(params![name, resolve], |r| {
+            Ok(Binding {
+                member: r.get(0)?,
+                handle: r.get(1)?,
+                joining: r.get(2)?,
+                departure: r.get(3)?,
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    if bindings.is_empty() {
+    if bindings.is_empty() && !stopping() {
         // An explicit sync should validate the grant even before the first join.
         link.post(&json!({"op":"sync","entries":[]}))?;
     }
     let mut count = 0;
     for batch in bindings.chunks(BATCH) {
-        let mut entries = Vec::new();
-        for (member, handle) in batch {
-            let outstanding = db
-                .query_row(
-                    "SELECT i.host_id,m.state FROM inbound i JOIN messages m ON i.local_id=m.id
-                 WHERE i.member=? AND NOT i.reported ORDER BY i.local_id LIMIT 1",
-                    [member],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-                )
-                .optional()?;
-            let mut entry = json!({"handle":handle});
-            if let Some((id, state)) = outstanding {
-                if matches!(state.as_str(), "unknown" | "submitted") {
-                    entry["receipt"] = json!({"id":id,"state":state});
-                } else {
-                    entry["holding"] = json!(id);
-                }
-            }
-            entries.push(entry);
-        }
+        ensure!(!stopping(), "sync stopped");
+        let entries = batch
+            .iter()
+            .map(|b| b.entry(&db))
+            .collect::<Result<Vec<_>>>()?;
         let response = link.post(&json!({"op":"sync","entries":entries}))?;
+        ensure!(!stopping(), "sync stopped");
         let items = response["entries"]
             .as_array()
             .filter(|a| a.len() == batch.len())
             .context("invalid sync response")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(link.current(&tx)?, "connection changed");
-        for ((item, (member, handle)), request) in items.iter().zip(batch).zip(entries) {
+        for ((item, binding), request) in items.iter().zip(batch).zip(entries) {
+            let Binding {
+                member,
+                handle,
+                joining,
+                departure,
+            } = binding;
             ensure!(item["handle"] == *handle, "mismatched session handle");
+            // A slow response must not release a pause from a newer leave.
             if !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM members WHERE id=? AND active)",
-                [member],
+                "SELECT EXISTS(SELECT 1 FROM members WHERE id=?1 AND active
+                    AND (SELECT id FROM departures WHERE member=?1) IS ?2)",
+                params![member, departure],
                 |r| r.get::<_, bool>(0),
             )? {
                 continue;
@@ -175,9 +239,19 @@ pub fn sync(name: &str) -> Result<Value> {
                 store::deactivate(&tx, *member)?;
                 continue;
             }
-            if let Some(id) = request["receipt"]["id"].as_i64() {
+            if *joining {
+                tx.execute("UPDATE bindings SET joining=0 WHERE member=?", [member])?;
+            }
+            if let Some(id) = departure {
+                tx.execute("DELETE FROM departures WHERE id=?", [id])?;
+            }
+            if request["prior"].is_string() {
+                reconcile(&tx, *member, item)?;
+            }
+            if let Some(id) = request["receipt"]["id"].as_str() {
                 tx.execute(
-                    "UPDATE inbound SET reported=1 WHERE member=? AND host_id=?",
+                    "UPDATE inbound SET reported=1 WHERE member=?1 AND local_id=(
+                        SELECT id FROM messages WHERE recipient=?1 AND uuid=?2)",
                     params![member, id],
                 )?;
             }
@@ -185,7 +259,87 @@ pub fn sync(name: &str) -> Result<Value> {
                 count += import(&tx, *member, &item["message"])?;
             }
         }
+        ensure!(!stopping(), "sync stopped");
         tx.commit()?;
     }
     Ok(json!({"synced":name,"imported":count}))
+}
+
+// Freeze new claims and collect the last result in one local transaction.
+// No lock is held during the HTTP request. A prompt already in flight might
+// have been accepted, so a departure cannot attest that it was cancelled.
+pub(super) fn depart(db: &mut Connection, link: &Link, member: Option<i64>) -> Result<Value> {
+    let old:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM inbound i JOIN members m ON i.member=m.id
+        WHERE m.active AND m.room=?1 AND (?2 IS NULL OR m.id=?2) AND i.legacy_id IS NOT NULL AND NOT i.reported)",
+        params![link.name,member],|r|r.get(0))?;
+    if old {
+        transfer(&link.name, false, || false)?;
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(link.current(&tx)?, "connection changed");
+    tx.execute(
+        "INSERT OR REPLACE INTO departures(member)
+        SELECT m.id FROM members m JOIN bindings b ON b.member=m.id
+        WHERE m.active AND m.room=?1 AND (?2 IS NULL OR m.id=?2)",
+        params![link.name, member],
+    )?;
+    let results=store::list(&tx,
+        "SELECT json_object('handle',b.handle,'id',msg.uuid,'state',
+            CASE msg.state WHEN 'pending' THEN 'cancelled' WHEN 'sending' THEN 'unknown' ELSE msg.state END)
+         FROM members m JOIN bindings b ON m.id=b.member JOIN inbound i ON i.member=m.id
+         JOIN messages msg ON msg.id=i.local_id
+         WHERE m.active AND m.room=?1 AND (?2 IS NULL OR m.id=?2) AND NOT i.reported",
+        params![link.name,member])?;
+    tx.commit()?;
+    Ok(results)
+}
+
+// The host commits these receipts and the membership change together.
+pub(super) fn record_departure(
+    db: &Connection,
+    grant: &Grant,
+    handle: Option<&str>,
+    req: &Value,
+) -> Result<()> {
+    let Some(receipts) = req.get("receipts") else {
+        return Ok(());
+    };
+    for receipt in receipts.as_array().context("invalid departure receipts")? {
+        let key = receipt["handle"]
+            .as_str()
+            .filter(|key| valid_key(key) && handle.is_none_or(|h| h == *key))
+            .context("invalid receipt handle")?;
+        if let Some(member) = store::membership(db, &grant.address(key))? {
+            record(db, member, receipt, true)?;
+        }
+    }
+    Ok(())
+}
+
+fn reconcile(db: &Connection, member: i64, item: &Value) -> Result<()> {
+    let msg = &item["message"];
+    if item["resume"] == true {
+        let id = message::id(&msg["id"])?;
+        let parent = message::optional(&msg["reply_to"])?;
+        db.execute(
+            "UPDATE messages SET uuid=?,reply_to=? WHERE id IN (
+                 SELECT local_id FROM inbound WHERE member=? AND legacy_id IS NOT NULL)",
+            params![id.to_string(), parent.map(|p| p.to_string()), member],
+        )?;
+        db.execute(
+            "UPDATE inbound SET legacy_id=NULL WHERE member=? AND legacy_id IS NOT NULL",
+            [member],
+        )?;
+    } else {
+        // A receipt reached the host before the upgrade but its response was lost.
+        ensure!(
+            msg.is_null() || item["resume"] == false,
+            "missing upgrade confirmation"
+        );
+        db.execute(
+            "UPDATE inbound SET reported=1 WHERE member=? AND legacy_id IS NOT NULL",
+            [member],
+        )?;
+    }
+    Ok(())
 }

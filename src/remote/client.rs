@@ -1,5 +1,5 @@
-use super::{random_key, read_key, valid_key};
-use crate::{Command, actions, store};
+use super::{random_key, read_key, sync, valid_key};
+use crate::{Command, actions, message, store};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -33,11 +33,11 @@ fn endpoint(url: &str) -> Result<String> {
             "plain HTTP requires a loopback IP and port"
         );
     }
-    Ok(format!("{base}/v1/link"))
+    Ok(format!("{base}/v2/link"))
 }
 
-// A host rejection is different from a timeout after a successful write.
-// Only a definite rejection permits releasing a local join reservation.
+// Only a definitely unsent or rejected first attempt can release a join
+// without reconciling the handle with the host.
 #[derive(Debug)]
 struct Rejected(String);
 impl std::fmt::Display for Rejected {
@@ -59,10 +59,21 @@ fn request(url: &str, key: &str, body: &Value) -> Result<Value> {
         .post(url)
         .header("Authorization", format!("Bearer {key}"))
         .send_json(body)
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "cannot confirm remote request; check connection and history before retrying"
-            )
+        .map_err(|error| {
+            let unsent = match error {
+                ureq::Error::HostNotFound
+                | ureq::Error::ConnectionFailed
+                | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => true,
+                ureq::Error::Io(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
+                _ => false,
+            };
+            if unsent {
+                anyhow::Error::new(Rejected("could not connect to server".into()))
+            } else {
+                anyhow::anyhow!(
+                    "cannot confirm remote request; check connection and history before retrying"
+                )
+            }
         })?;
     match response.status().as_u16() {
         200 | 400 => {
@@ -87,7 +98,9 @@ fn request(url: &str, key: &str, body: &Value) -> Result<Value> {
             }
             Ok(result)
         }
-        401 => bail!("invalid or revoked grant; check the server and invitation"),
+        401 => bail!(Rejected(
+            "invalid or revoked grant; check the server and invitation".into()
+        )),
         status => bail!("unexpected server status {status}; check history before retrying"),
     }
 }
@@ -159,9 +172,10 @@ pub fn disconnect(name: &str, forget: bool) -> Result<Value> {
     let mut db = store::open()?;
     let link = Link::load(&db, name)?;
     if !forget {
+        let receipts = sync::depart(&mut db, &link, None)?;
         let reply = link
-            .post(&json!({"op":"disconnect"}))
-            .context("use --forget only if the host cannot be reached or the grant was revoked")?;
+            .post(&json!({"op":"disconnect","receipts":receipts}))
+            .context("disconnect unconfirmed; retry or sync to resume. Use --forget only if the host is unavailable or the grant was revoked")?;
         ensure!(reply["disconnected"] == true, "disconnect not confirmed");
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -212,6 +226,10 @@ pub fn route(db: &Connection, actor: Option<(&str, &str)>, cmd: &Command) -> Res
         )
         .optional()?;
     let (room, member, handle) = if let Some((room, id, handle, joining)) = binding {
+        ensure!(
+            !joining || matches!(cmd, Command::Join { .. } | Command::Whoami | Command::Leave),
+            "join unconfirmed; use whoami or sync to resolve it, or leave to cancel"
+        );
         if let Command::Join { name, alias, .. } = cmd {
             ensure!(
                 joining && *name == room,
@@ -225,6 +243,7 @@ pub fn route(db: &Connection, actor: Option<(&str, &str)>, cmd: &Command) -> Res
                 *alias == requested,
                 "retry the outstanding join with its original alias"
             );
+            db.execute("UPDATE bindings SET joining=joining+1 WHERE member=?", [id])?;
         }
         (room, id, handle)
     } else if let Command::Join { name, alias, .. } = cmd {
@@ -267,46 +286,134 @@ fn is_link(db: &Connection, room: &str) -> Result<bool> {
 }
 
 impl Route {
+    // Keep the CLI's unpaged array result. Each HTTP call is bounded and
+    // rechecks the grant, membership and history peer on the original host.
+    fn fetch_all(&self, mut request: Value) -> Result<Value> {
+        request["args"]["limit"] = json!(message::PAGE_SIZE);
+        let mut all = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let mut result = self.link.post(&request)?;
+            let rows = result
+                .get_mut("items")
+                .and_then(Value::as_array_mut)
+                .filter(|rows| rows.len() <= usize::from(message::PAGE_SIZE))
+                .context("invalid message page")?;
+            for row in &*rows {
+                ensure!(
+                    seen.insert(message::id(&row["id"])?),
+                    "duplicate message in remote history"
+                );
+            }
+            let last = rows.last().map(|row| row["id"].clone());
+            all.append(rows);
+            let next = message::optional(&result["next"])?;
+            if request["args"]["through"].is_null() {
+                request["args"]["through"] = result["through"].clone();
+            }
+            ensure!(
+                request["args"]["through"] == result["through"],
+                "remote history changed"
+            );
+            if let Some(next) = next {
+                ensure!(
+                    last == Some(json!(next)) && message::id(&result["through"])? != next,
+                    "invalid next page"
+                );
+                request["args"]["after"] = json!(next);
+            } else {
+                ensure!(
+                    last.unwrap_or(Value::Null) == result["through"],
+                    "incomplete message page"
+                );
+                return Ok(Value::Array(all));
+            }
+        }
+    }
+
     pub fn member(&self) -> i64 {
         self.member
     }
     pub fn execute(self, db: &mut Connection, cmd: Command) -> Result<Value> {
         let args = actions::encode(&cmd)?;
-        let result = self
-            .link
-            .post(&json!({"op":"call","handle":self.handle,"harness":self.harness,"args":args}));
+        let mut request =
+            json!({"op":"call","handle":self.handle,"harness":self.harness,"args":args});
+        if matches!(cmd, Command::Leave) {
+            request["receipts"] = sync::depart(db, &self.link, Some(self.member))?;
+        }
+        let result = match &cmd {
+            Command::Inbox { id: None, page } | Command::History { page, .. }
+                if !page.requested() =>
+            {
+                self.fetch_all(request)
+            }
+            _ => self.link.post(&request),
+        };
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
-            store::membership(&tx, &self.sid)? == Some(self.member),
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM members WHERE active AND session=? AND id=?)",
+                params![self.sid, self.member],
+                |r| r.get::<_, bool>(0)
+            )?,
             "membership changed during remote request"
         );
         let value = match result {
             Err(e) => {
-                if matches!(cmd, Command::Join { .. }) && e.is::<Rejected>() {
-                    store::deactivate(&tx, self.member)?;
-                    tx.commit()?;
+                if matches!(cmd, Command::Leave) {
+                    return Err(
+                        e.context("leave unconfirmed; retry leave or sync to resume delivery")
+                    );
                 }
-                if matches!(cmd, Command::Join { .. }) && !e.is::<Rejected>() {
+                if matches!(cmd, Command::Join { .. }) {
+                    let attempts: i64 = tx.query_row(
+                        "SELECT joining FROM bindings WHERE member=?",
+                        [self.member],
+                        |r| r.get(0),
+                    )?;
+                    if attempts == 1 && e.is::<Rejected>() {
+                        store::deactivate(&tx, self.member)?;
+                        tx.commit()?;
+                        return Err(e);
+                    }
                     return Err(e.context(
-                        "join unconfirmed; check whoami or repeat the same join when reconnected",
+                        "join unconfirmed; check whoami or sync when reconnected, repeat the original join, or leave to cancel",
                     ));
                 }
                 return Err(e);
             }
             Ok(v) => v,
         };
+        if value["inactive"] == true && matches!(cmd, Command::Whoami | Command::Leave) {
+            let alias: String = tx.query_row(
+                "SELECT requested FROM bindings WHERE member=?",
+                [self.member],
+                |r| r.get(0),
+            )?;
+            store::deactivate(&tx, self.member)?;
+            tx.commit()?;
+            if matches!(cmd, Command::Leave) {
+                return Ok(json!({"left":alias}));
+            }
+            bail!("no remote membership; released the local reservation");
+        }
         match cmd {
             Command::Join { .. } => {
                 ensure!(value["joined"].is_string(), "join was not confirmed");
                 ensure!(value["alias"].is_string(), "missing remote alias");
             }
             Command::Leave => {
+                ensure!(value["left"].is_string(), "leave not confirmed");
+                tx.execute(
+                    "UPDATE inbound SET reported=1 WHERE member=?",
+                    [self.member],
+                )?;
                 store::deactivate(&tx, self.member)?;
             }
             _ => (),
         }
         tx.execute(
-            "UPDATE bindings SET joining=0 WHERE member=? AND joining=1",
+            "UPDATE bindings SET joining=0 WHERE member=? AND joining<>0",
             [self.member],
         )?;
         tx.commit()?;
@@ -340,7 +447,7 @@ mod tests {
         }
         assert_eq!(
             endpoint("https://example.org/cstm/").unwrap(),
-            "https://example.org/cstm/v1/link"
+            "https://example.org/cstm/v2/link"
         );
         assert!(endpoint("http://127.0.0.1:7477").is_ok());
         assert!(endpoint("http://[::1]:7477").is_ok());

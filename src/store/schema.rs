@@ -1,0 +1,157 @@
+//! Bootstrap and upgrade under the same write lock, once per database.
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, TransactionBehavior};
+use std::time::Duration;
+use uuid::Uuid;
+
+pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
+    db.busy_timeout(Duration::from_secs(3))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    // SQLite calls this once per row of a membership event's INSERT SELECT.
+    db.create_scalar_function(
+        "uuid_v4",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        |_| Ok(Uuid::new_v4().to_string()),
+    )?;
+    if schema_current(db)? {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !schema_current(&tx)? {
+        migrate(&tx)?;
+        tx.pragma_update(None, "user_version", 2)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn schema_current(db: &Connection) -> Result<bool> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(
+        matches!(version, 0 | 2),
+        "unsupported database version {version}"
+    );
+    Ok(version == 2)
+}
+
+// Both the original local DB and the pre-release sharing DB were unversioned.
+// Rebuild only the queue tables, preserving row numbers and delivery state.
+fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let old = tx.table_exists(None, "messages")?;
+    let imports = tx.table_exists(None, "inbound")?;
+    if old {
+        tx.execute_batch(
+            "DROP VIEW IF EXISTS entries;
+             DROP INDEX IF EXISTS inbox;
+             DROP INDEX IF EXISTS ready;
+             ALTER TABLE messages RENAME TO messages_v1;",
+        )?;
+    }
+    if imports {
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS outstanding;
+             ALTER TABLE inbound RENAME TO inbound_v1;",
+        )?;
+    }
+    tx.execute_batch(include_str!("../schema.sql"))?;
+    if old {
+        tx.execute_batch(
+            "INSERT INTO messages(id,uuid,sender,recipient,author,target,kind,body,state,due,created)
+             SELECT id,uuid_v4(),sender,recipient,author,target,kind,body,state,due,created FROM messages_v1;
+             UPDATE messages AS m SET reply_to=p.uuid FROM messages_v1 AS old JOIN messages AS p ON p.id=old.parent
+             WHERE m.id=old.id AND m.sender<>m.recipient;"
+        )?;
+    }
+    if imports {
+        // Imported copies use sender=recipient. Their old parent, like host_id,
+        // belonged to a different database. Sync restores the host's UUIDs.
+        tx.execute_batch(
+            "INSERT INTO inbound(local_id,member,reported,legacy_id)
+             SELECT local_id,member,reported,CASE WHEN NOT reported THEN host_id END FROM inbound_v1;
+             DROP TABLE inbound_v1;
+             UPDATE links SET endpoint=substr(endpoint,1,length(endpoint)-8)||'/v2/link'
+             WHERE substr(endpoint,-8)='/v1/link';"
+        )?;
+    }
+    if old {
+        tx.execute_batch("DROP TABLE messages_v1;")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Command, actions::execute, message::Page, store::claim};
+
+    fn original_database() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE rooms(name TEXT PRIMARY KEY);
+            INSERT INTO rooms VALUES('r');
+            CREATE TABLE members(id INTEGER PRIMARY KEY AUTOINCREMENT,room TEXT,alias TEXT,session TEXT,harness TEXT,active INTEGER DEFAULT 1);
+            INSERT INTO members(room,alias,session,harness) VALUES('r','a','codex:a','codex'),('r','b','agy:b','agy');
+            CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,sender INTEGER,recipient INTEGER,author TEXT,target TEXT,kind TEXT,body TEXT,parent INTEGER,state TEXT,due INTEGER,created INTEGER);
+            CREATE VIEW entries AS SELECT * FROM messages;
+            INSERT INTO messages VALUES(9,1,2,'a','b','dm','old',NULL,'submitted',0,123),
+                                       (17,2,1,'b','a','dm','answer',9,'pending',0,124);")?;
+        Ok(db)
+    }
+
+    #[test]
+    fn failed_backfill_rolls_back_schema_data_and_version() -> Result<()> {
+        let mut db = original_database()?;
+        // Simulate a broken foreign key that fails after renaming the tables.
+        db.execute("UPDATE messages SET recipient=999 WHERE id=17", [])?;
+        assert!(initialize(&mut db).is_err());
+        assert!(!schema_current(&db)?);
+        assert!(!db.table_exists(None, "messages_v1")?);
+        assert_eq!(
+            db.query_row("SELECT parent FROM entries WHERE id=17", [], |r| r
+                .get::<_, i64>(0))?,
+            9
+        );
+        db.execute("UPDATE messages SET recipient=1 WHERE id=17", [])?;
+        initialize(&mut db)?;
+        assert!(schema_current(&db)?);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_keeps_reply_chains_and_pending_delivery_stable_across_reopens() -> Result<()> {
+        let mut db = original_database()?;
+        initialize(&mut db)?;
+        let history = |db: &mut Connection| {
+            execute(
+                db,
+                Some("agy:b"),
+                Command::History {
+                    alias: "a".into(),
+                    page: Page::default(),
+                },
+            )
+        };
+        let prior = history(&mut db)?;
+        let id = crate::message::id(&prior[0]["id"])?;
+        assert_eq!(prior[0]["body"], "old");
+        assert_eq!(prior[0]["state"], "submitted");
+        assert_eq!(prior[1]["reply_to"], prior[0]["id"]);
+        assert_eq!(prior[1]["created"], 124);
+        initialize(&mut db)?;
+        assert_eq!(history(&mut db)?, prior);
+        let job = claim(&mut db, "codex", None)?.unwrap();
+        assert_eq!(job.row_id, 17);
+        assert_eq!(job.id, crate::message::id(&prior[1]["id"])?);
+        assert!(job.text.contains(&id.to_string()));
+        execute(
+            &mut db,
+            Some("agy:b"),
+            Command::Reply {
+                id,
+                body: "more".into(),
+            },
+        )?;
+        assert_eq!(history(&mut db)?[2]["reply_to"], prior[0]["id"]);
+        Ok(())
+    }
+}

@@ -313,7 +313,7 @@ fn timestamp(v: &Value) -> String {
 }
 
 fn messages(v: &Value, s: &Style, heading: &str) -> String {
-    let rows = items(v);
+    let rows = items(v.get("items").unwrap_or(v));
     if rows.is_empty() {
         return format!("  {heading}  ·  No messages yet.");
     }
@@ -341,12 +341,12 @@ fn messages(v: &Value, s: &Style, heading: &str) -> String {
             _ => s.muted(&text(&row["state"])),
         };
         let reply = row["reply_to"]
-            .as_i64()
-            .map(|id| format!("  ↳ #{id}"))
+            .as_str()
+            .map(|id| format!("  ↳ #{}", clean(id)))
             .unwrap_or_default();
         lines.push(format!(
             "\n  {}  {}{reply}  ·  {}  ·  {state}",
-            s.accent(&format!("#{}", row["id"])),
+            s.accent(&format!("#{}", text(&row["id"]))),
             s.title(&route),
             s.muted(&timestamp(&row["created"]))
         ));
@@ -355,6 +355,13 @@ fn messages(v: &Value, s: &Style, heading: &str) -> String {
                 lines.push(format!("    {} {}", s.muted("│"), clean(line)));
             }
         }
+    }
+    if let Some(next) = v["next"].as_str() {
+        lines.push(format!(
+            "  Next page  --after {} --through {}",
+            clean(next),
+            text(&v["through"])
+        ));
     }
     lines.join("\n")
 }
@@ -381,7 +388,7 @@ pub fn render(command: &Command, v: &Value) -> String {
                 "○ Antigravity listener stopped".into()
             }
         }
-        History { alias } => messages(v, &s, &format!("History with @{}", clean(alias))),
+        History { alias, .. } => messages(v, &s, &format!("History with @{}", clean(alias))),
         Create { .. } => format!("{ok} Created {}", s.accent(&text(&v["created"]))),
         Delete { .. } => format!("{ok} Deleted {}", text(&v["deleted"])),
         Join { .. } => format!(
@@ -411,7 +418,7 @@ pub fn render(command: &Command, v: &Value) -> String {
             } else {
                 "Queued"
             },
-            v["id"],
+            text(&v["id"]),
             text(&v["to"])
         ),
         Events { .. } => {

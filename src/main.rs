@@ -5,6 +5,7 @@ mod claude;
 mod codex;
 mod daemon;
 mod mcp;
+mod message;
 mod output;
 mod platform;
 mod remote;
@@ -16,6 +17,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use platform::{home, state_path};
 use serde_json::{Value, json};
 use std::{env, fs, path::PathBuf};
+use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -63,13 +65,19 @@ enum Command {
     Whoami,
     /// Queue a direct message to an alias
     Send { alias: String, body: String },
-    /// Reply to a received DM by message ID
-    Reply { id: i64, body: String },
+    /// Reply to a received DM by its UUIDv4
+    Reply {
+        #[arg(value_parser = message::parse, value_name = "UUID")]
+        id: Uuid,
+        body: String,
+    },
     /// Show received DMs and membership events
     Inbox {
         /// Only show this message from your own inbox
-        #[arg(long)]
-        id: Option<i64>,
+        #[arg(long, value_parser = message::parse, value_name = "UUID",conflicts_with_all=["limit","after","through","latest"])]
+        id: Option<Uuid>,
+        #[command(flatten)]
+        page: message::Page,
     },
     /// Run inside an Antigravity background task for live notifications
     Listen {
@@ -84,7 +92,11 @@ enum Command {
         recover: Option<String>,
     },
     /// Show messages exchanged with a participant
-    History { alias: String },
+    History {
+        alias: String,
+        #[command(flatten)]
+        page: message::Page,
+    },
     /// Configure which future membership events wake this session
     Events {
         #[command(subcommand)]

@@ -1,15 +1,21 @@
-use super::{Command, Event, Preference, home};
+mod schema;
+pub(crate) use schema::initialize;
+
+use super::{
+    Command, Event, Preference, home,
+    message::{PAGE_SIZE, Page},
+};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, params};
 use serde_json::{Value, json};
-use std::time::Duration;
+use uuid::Uuid;
 
 pub fn open() -> Result<Connection> {
-    let db = Connection::open(home()?.join("state.sqlite"))?;
-    db.busy_timeout(Duration::from_secs(3))?;
-    db.execute_batch(include_str!("schema.sql"))?;
+    let mut db = Connection::open(home()?.join("state.sqlite"))?;
+    initialize(&mut db)?;
     Ok(db)
 }
+
 pub(crate) fn validate(s: &str) -> Result<()> {
     ensure!(
         !s.is_empty()
@@ -20,13 +26,85 @@ pub(crate) fn validate(s: &str) -> Result<()> {
     Ok(())
 }
 pub(crate) fn list(db: &Connection, sql: &str, args: impl Params) -> Result<Value> {
+    Ok(Value::Array(rows(db, sql, args)?))
+}
+
+fn rows(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>> {
     let mut q = db.prepare(sql)?;
     let rows = q.query_map(args, |r| r.get::<_, String>(0))?;
     let mut result = Vec::new();
     for row in rows {
         result.push(serde_json::from_str::<Value>(&row?)?);
     }
-    Ok(Value::Array(result))
+    Ok(result)
+}
+
+// Both cursors must belong to this membership's exact view. Always order by
+// the host's append sequence, never the UUID or the wall clock.
+fn messages(
+    db: &Connection,
+    me: i64,
+    peer: Option<i64>,
+    page: Page,
+    remote: bool,
+) -> Result<Value> {
+    let scope = if peer.is_some() {
+        "kind='dm' AND ((sender=?1 AND recipient=?2) OR (sender=?2 AND recipient=?1))"
+    } else {
+        "recipient=?1 AND ?2 IS NULL"
+    };
+    if !page.requested() && !remote {
+        return list(
+            db,
+            &format!("SELECT payload FROM entries WHERE {scope} ORDER BY id"),
+            params![me, peer],
+        );
+    }
+    let position = |id: Uuid| -> Result<i64> {
+        db.query_row(
+            &format!("SELECT id FROM messages WHERE {scope} AND uuid=?3"),
+            params![me, peer, id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .context("cursor is outside this inbox or history")
+    };
+    let after = page.after.map(position).transpose()?.unwrap_or_default();
+    let (end, through) = if let Some(last) = page.through {
+        (position(last)?, Some(last.to_string()))
+    } else {
+        db.query_row(
+            &format!("SELECT id,uuid FROM messages WHERE {scope} ORDER BY id DESC LIMIT 1"),
+            params![me, peer],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default()
+    };
+    ensure!(after <= end, "after is beyond through");
+    let limit = page.limit.unwrap_or(PAGE_SIZE);
+    let order = if page.latest { "DESC" } else { "ASC" };
+    let mut items = rows(
+        db,
+        &format!(
+            "SELECT payload FROM entries WHERE {scope}
+        AND id>?3 AND id<=?4 ORDER BY id {order} LIMIT ?5"
+        ),
+        params![me, peer, after, end, limit + 1],
+    )?;
+    let more = items.len() > usize::from(limit);
+    if !page.requested() && !more {
+        return Ok(Value::Array(items));
+    }
+    items.truncate(usize::from(limit));
+    if page.latest {
+        items.reverse();
+    }
+    let next = items
+        .last()
+        .filter(|_| more && !page.latest)
+        .map(|m| &m["id"]);
+    Ok(json!({"items":items,"next":next,"through":through}))
 }
 struct Member {
     id: i64,
@@ -49,16 +127,18 @@ fn find(db: &Connection, condition: &str, args: impl Params) -> Result<Member> {
     .context("no such active member")
 }
 fn event(db: &Connection, m: &Member, kind: Event, body: &str) -> Result<()> {
-    db.execute("INSERT INTO messages(sender,recipient,author,target,kind,body,state)
-        SELECT ?1,id,?2,alias,?3,?4,CASE WHEN EXISTS(SELECT 1 FROM preferences WHERE member=members.id AND event=?3) THEN 'pending' ELSE 'quiet' END
+    db.execute("INSERT INTO messages(uuid,sender,recipient,author,target,kind,body,state)
+        SELECT uuid_v4(),?1,id,?2,alias,?3,?4,CASE WHEN EXISTS(SELECT 1 FROM preferences WHERE member=members.id AND event=?3) THEN 'pending' ELSE 'quiet' END
         FROM members WHERE active AND room=?5 AND id<>?1",params![m.id,m.alias,kind.name(),body,m.group])?;
     Ok(())
 }
 // The host publishes the leave event. A client only retires its local queue.
 pub(crate) fn deactivate(db: &Connection, member: i64) -> Result<()> {
     db.execute("UPDATE members SET active=0 WHERE id=?", [member])?;
+    db.execute("DELETE FROM departures WHERE member=?", [member])?;
     db.execute(
-        "UPDATE messages SET state='cancelled' WHERE recipient=? AND state='pending'",
+        "UPDATE messages SET state=CASE WHEN offered THEN 'unknown' ELSE 'cancelled' END
+         WHERE recipient=? AND state='pending'",
         [member],
     )?;
     Ok(())
@@ -73,7 +153,7 @@ fn send(
     from: &Member,
     to: Member,
     body: String,
-    parent: Option<i64>,
+    parent: Option<Uuid>,
 ) -> Result<Value> {
     ensure!(from.id != to.id, "cannot send to self");
     ensure!(
@@ -81,11 +161,11 @@ fn send(
         "expected 1-65536 bytes of nonblank text"
     );
     let (id, state) = db.query_row(
-        "INSERT INTO messages(sender,recipient,author,target,kind,body,parent,state)
-         SELECT ?1,?2,?3,?4,'dm',?5,?6,CASE WHEN harness IN ('manual','@manual') THEN 'manual' ELSE 'pending' END
-         FROM members WHERE id=?2 RETURNING id,state",
-        params![from.id, to.id, from.alias, to.alias, body, parent],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        "INSERT INTO messages(uuid,sender,recipient,author,target,kind,body,reply_to,state)
+         SELECT uuid_v4(),?1,?2,?3,?4,'dm',?5,?6,CASE WHEN harness IN ('manual','@manual') THEN 'manual' ELSE 'pending' END
+         FROM members WHERE id=?2 RETURNING uuid,state",
+        params![from.id, to.id, from.alias, to.alias, body, parent.map(|id|id.to_string())],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     )?;
     Ok(json!({"id":id,"to":to.alias,"state":state}))
 }
@@ -191,23 +271,20 @@ pub(crate) fn execute_in(
                     Reply { id, body } => {
                         let peer = find(
                             db,
-                            "room=? AND id=(SELECT sender FROM messages WHERE id=? AND recipient=? AND kind='dm')",
-                            params![me.group, id, me.id],
+                            "room=? AND id=(SELECT sender FROM messages WHERE uuid=? AND recipient=? AND kind='dm')",
+                            params![me.group, id.to_string(), me.id],
                         )?;
                         send(db, &me, peer, body, Some(id))?
                     }
-                    Inbox { id } => list(
-                        db,
-                        "SELECT payload FROM entries WHERE recipient=?1 AND (?2 IS NULL OR id=?2) ORDER BY id",
-                        params![me.id, id],
-                    )?,
-                    History { alias } => {
+                    Inbox { id:Some(id),page } => {
+                        ensure!(!page.requested(),"inbox id cannot be combined with pagination");
+                        list(db,"SELECT payload FROM entries WHERE recipient=?1 AND uuid=?2",
+                            params![me.id,id.to_string()])?
+                    }
+                    Inbox {id:None,page}=>messages(db,me.id,None,page,h.starts_with('@'))?,
+                    History { alias,page } => {
                         let peer = find(db, "room=? AND alias=?", [&me.group, &alias])?;
-                        list(
-                            db,
-                            "SELECT payload FROM entries WHERE kind='dm' AND ((sender=?1 AND recipient=?2) OR (sender=?2 AND recipient=?1)) ORDER BY id",
-                            [me.id, peer.id],
-                        )?
+                        messages(db,me.id,Some(peer.id),page,h.starts_with('@'))?
                     }
                     Events { action } => {
                         match action {
@@ -239,7 +316,7 @@ pub(crate) fn execute_in(
 pub struct Job {
     // id is visible to the recipient. row_id is only for local queue updates.
     pub row_id: i64,
-    pub id: i64,
+    pub id: Uuid,
     pub native: String,
     pub text: String,
 }
@@ -251,7 +328,7 @@ pub enum Outcome {
 pub fn membership(db: &Connection, session: &str) -> Result<Option<i64>> {
     Ok(db
         .query_row(
-            "SELECT id FROM members WHERE active AND session=?",
+            "SELECT id FROM participants WHERE session=?",
             [session],
             |r| r.get(0),
         )
@@ -261,7 +338,7 @@ pub fn membership(db: &Connection, session: &str) -> Result<Option<i64>> {
 pub fn request_recovery(db: &mut Connection, member: i64) -> Result<Option<String>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
-        "INSERT OR IGNORE INTO agy_recovery(member) SELECT id FROM members WHERE active AND id=?",
+        "INSERT OR IGNORE INTO agy_recovery(member) SELECT id FROM participants WHERE id=?",
         [member],
     )? == 0
     {
@@ -294,8 +371,8 @@ pub fn claim_recovery(db: &Connection, member: i64, token: &str) -> Result<()> {
 pub fn listener_state(db: &Connection, sid: &str) -> Result<Option<(i64, i64)>> {
     Ok(db
         .query_row(
-            "SELECT m.id,coalesce(r.paused,0) FROM members m
-         LEFT JOIN agy_recovery r ON r.member=m.id WHERE m.active AND m.session=?",
+            "SELECT m.id,coalesce(r.paused,0) FROM participants m
+         LEFT JOIN agy_recovery r ON r.member=m.id WHERE m.session=?",
             [sid],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -374,23 +451,23 @@ pub fn claim_in(
         [],
     )?;
     let row = tx.query_row(
-        "SELECT e.id,m.session,e.payload,coalesce(i.host_id,e.id) FROM entries e JOIN members m ON m.id=e.recipient
+        "SELECT e.id,m.session,e.payload FROM entries e JOIN participants m ON m.id=e.recipient
       LEFT JOIN inbound i ON i.local_id=e.id
-      WHERE m.active AND m.harness=?1 AND (?2 IS NULL OR m.id=?2)
+      WHERE i.legacy_id IS NULL AND m.harness=?1 AND (?2 IS NULL OR m.id=?2)
         AND e.state='pending' AND e.due<=unixepoch()
         AND NOT EXISTS(SELECT 1 FROM messages prev WHERE prev.recipient=e.recipient AND prev.id<e.id AND prev.state IN ('sending','pending'))
       ORDER BY e.id LIMIT 1",
       params![harness,member],
-      |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?))
+      |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))
     ).optional()?;
-    let result = if let Some((row_id, sid, payload, id)) = row {
+    let result = if let Some((row_id, sid, payload)) = row {
         tx.execute(
             "UPDATE messages SET state='sending',due=unixepoch()+300 WHERE id=?",
             [row_id],
         )?;
         let native = sid.split_once(':').context("missing harness")?.1.to_owned();
         let mut data: Value = serde_json::from_str(&payload)?;
-        data["id"] = json!(id);
+        let id = crate::message::id(&data["id"])?;
         data.as_object_mut()
             .context("invalid message")?
             .remove("state");
@@ -431,7 +508,7 @@ mod tests {
     #[test]
     fn recovery_is_single_use_and_expires_if_another_listener_starts() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("schema.sql"))?;
+        initialize(&mut db)?;
         db.execute_batch("INSERT INTO rooms VALUES('r')")?;
         let member = insert_member(&db, "agy:a", "agy", "r", "tester")?;
         let token = request_recovery(&mut db, member)?.unwrap();
@@ -452,7 +529,7 @@ mod tests {
     #[test]
     fn delayed_start_cannot_override_a_stop_or_follow_a_rejoin() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("schema.sql"))?;
+        initialize(&mut db)?;
         db.execute_batch("INSERT INTO rooms VALUES('r')")?;
         let first = insert_member(&db, "agy:a", "agy", "r", "tester")?;
         pause_listener(&db, first)?;
@@ -475,7 +552,7 @@ mod tests {
     #[test]
     fn deferred_messages_preserve_order_and_ambiguous_delivery_is_never_replayed() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("schema.sql"))?;
+        initialize(&mut db)?;
         db.execute_batch("INSERT INTO rooms VALUES('r');
             INSERT INTO members(room,alias,session,harness) VALUES('r','first','codex:a','codex'),('r','other','agy:b','agy');")?;
         for body in ["one", "two", "three"] {
@@ -493,18 +570,25 @@ mod tests {
         assert!(claim(&mut db, "agy", Some(member + 1))?.is_none());
         let first = next(&mut db)?.unwrap();
         assert!(next(&mut db)?.is_none());
-        finish(&db, first.id, Outcome::Retry)?;
+        finish(&db, first.row_id, Outcome::Retry)?;
         assert!(next(&mut db)?.is_none());
         db.execute("UPDATE messages SET due=0", [])?;
         assert_eq!(next(&mut db)?.unwrap().id, first.id);
-        finish(&db, first.id, Outcome::Submitted)?;
+        finish(&db, first.row_id, Outcome::Submitted)?;
         let second = next(&mut db)?.unwrap();
-        db.execute("UPDATE messages SET due=0 WHERE id=?", [second.id])?;
+        db.execute("UPDATE messages SET due=0 WHERE id=?", [second.row_id])?;
         let third = next(&mut db)?.unwrap();
-        assert!(third.id > second.id);
-        finish(&db, third.id, Outcome::Unknown)?;
+        assert!(third.row_id > second.row_id);
+        finish(&db, third.row_id, Outcome::Unknown)?;
         assert!(next(&mut db)?.is_none());
-        let history = execute(&mut db, Some("agy:b"), Command::Inbox { id: None })?;
+        let history = execute(
+            &mut db,
+            Some("agy:b"),
+            Command::Inbox {
+                id: None,
+                page: Page::default(),
+            },
+        )?;
         assert_eq!(history[0]["state"], "submitted");
         assert_eq!(history[1]["state"], "unknown");
         assert_eq!(history[2]["state"], "unknown");

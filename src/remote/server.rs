@@ -113,8 +113,8 @@ pub async fn serve(address: SocketAddr, json_output: bool) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     let url = format!("http://{}", listener.local_addr()?);
     let app = Router::new()
-        .route("/v1/link", post(|h, r| handle(Api::Link, h, r)))
-        .route("/v1/manual", post(|h, r| handle(Api::Manual, h, r)))
+        .route("/v2/link", post(|h, r| handle(Api::Link, h, r)))
+        .route("/v2/manual", post(|h, r| handle(Api::Manual, h, r)))
         .route("/mcp", post(|h, r| handle(Api::Mcp, h, r)))
         .layer(DefaultBodyLimit::max(512 * 1024))
         .layer(middleware::from_fn(guard));

@@ -170,6 +170,10 @@ def check(url):
     fields = content["application/json"]["schema"]["properties"]
     assert set(fields) == set(schema)
     assert fields["action"] == schema["action"]
+    assert fields["id"] == schema["id"]
+    for key in ("limit", "after", "through", "latest"):
+        assert fields[key] == schema[key]
+    assert schema["id"]["type"] == "string" and schema["id"]["format"] == "uuid"
 
     def api(**args):
         return post(route, "Bearer " + muse.read_text().strip(), args)
@@ -183,6 +187,18 @@ def check(url):
     assert item["body"] == "hello"
     read_result(post(path, header, tool(action="reply", id=item["id"], body="review")))
     assert api(action="history", alias="grok")[-1]["reply_to"] == item["id"]
+    recent = api(action="history", alias="grok", limit=1, latest=True)
+    assert recent["items"][0]["reply_to"] == item["id"]
+    assert recent["next"] is None
+    for i in range(32):
+        read_result(post(path, header, tool(action="send", alias="muse", body=str(i))))
+    first = api(action="history", alias="grok")
+    assert len(first["items"]) == 32 and first["next"] == first["items"][-1]["id"]
+    last = api(
+        action="history", alias="grok", after=first["next"], through=first["through"]
+    )
+    assert [item["body"] for item in last["items"]] == ["30", "31"]
+    assert last["next"] is None
 
     # Launch the private tunnel's local command only. Revoke while it is open.
     dot, grant = credential("dot")

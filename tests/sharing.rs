@@ -13,6 +13,18 @@ impl Device {
     fn new() -> Self {
         Self(tempfile::tempdir().unwrap())
     }
+    fn db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.0.path().join("state/state.sqlite")).unwrap()
+    }
+    fn state(&self, message: &Value) -> String {
+        self.db()
+            .query_row(
+                "SELECT state FROM messages WHERE uuid=?",
+                [message["id"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
     fn command(&self, sid: &str) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_cstm"));
         c.env("CSTM_HOME", self.0.path().join("state"))
@@ -67,9 +79,12 @@ impl Device {
         Server(child, url)
     }
     fn hook(&self, sid: &str) -> Output {
+        self.agy_hook(sid, "stop")
+    }
+    fn agy_hook(&self, sid: &str, action: &str) -> Output {
         let mut hook = self
             .command(sid)
-            .args(["hook", "stop"])
+            .args(["hook", action])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -131,7 +146,7 @@ fn account_connection_is_scoped_but_sessions_join_independently() {
     c.ok(other, &["join", "remote", "--as", "charlie"]);
     assert_eq!(h.ok(sid, &["members"]).as_array().unwrap().len(), 3);
     let sent = c.ok(sid, &["send", "alice", "please review"]);
-    let id = sent["id"].to_string();
+    let id = sent["id"].as_str().unwrap().to_owned();
     assert_eq!(
         h.ok(sid, &["inbox", "--id", &id])[0]["body"],
         "please review"
@@ -151,7 +166,210 @@ fn account_connection_is_scoped_but_sessions_join_independently() {
 }
 
 #[test]
-fn both_machines_can_host_and_receive_even_when_names_and_message_ids_collide() {
+fn pages_use_membership_scoped_cursors_and_a_stable_upper_bound() {
+    let (host, client, _server) = pair();
+    let sid = "agy:one";
+    for n in 0..35 {
+        host.ok(sid, &["send", "bob", &format!("m{n}")]);
+    }
+    let page = client.ok(sid, &["history", "alice", "--limit", "32"]);
+    assert_eq!(page["items"].as_array().unwrap().len(), 32);
+    assert_eq!(page["next"], page["items"][31]["id"]);
+    let after = page["next"].as_str().unwrap();
+    let through = page["through"].as_str().unwrap();
+    let late = host.ok(sid, &["send", "bob", "late"]);
+    let tail = client.ok(
+        sid,
+        &["history", "alice", "--after", after, "--through", through],
+    );
+    assert_eq!(tail["items"].as_array().unwrap().len(), 3);
+    assert_eq!(tail["items"][2]["id"], through);
+    assert!(tail["next"].is_null());
+    let latest = client.ok(sid, &["inbox", "--limit", "2", "--latest"]);
+    assert_eq!(latest["items"][0]["id"], through);
+    assert_eq!(latest["items"][1]["id"], late["id"]);
+    let all = client.ok(sid, &["inbox"]);
+    assert_eq!(all.as_array().unwrap().len(), 36);
+    assert_eq!(client.ok(sid, &["history", "alice"]), all);
+    assert_eq!(host.ok(sid, &["history", "bob"]), all);
+    host.reject(sid, &["inbox", "--after", after]);
+    host.ok(sid, &["leave"]);
+    host.ok("agy:replacement", &["join", "work", "--as", "alice"]);
+    client.reject(
+        sid,
+        &["history", "alice", "--after", after, "--through", through],
+    );
+}
+
+#[test]
+fn final_receipts_survive_leave_or_disconnect_without_an_extra_poll() {
+    for leave in [true, false] {
+        let (h, c, _server) = pair();
+        let sid = "agy:one";
+        c.ok("fixture:other", &["join", "remote", "--as", "carol"]);
+        let first = h.ok(sid, &["send", "bob", "via hook"]);
+        let later = h.ok(sid, &["send", "bob", "still queued"]);
+        let adapter = h.ok(sid, &["send", "carol", "via adapter"]);
+        c.ok(sid, &["sync", "remote"]);
+        assert!(c.hook(sid).status.success());
+        assert_eq!(c.state(&first), "unknown");
+        c.db()
+            .execute(
+                "UPDATE messages SET state='submitted' WHERE uuid=?",
+                [adapter["id"].as_str().unwrap()],
+            )
+            .unwrap();
+        c.ok(sid, &["reply", first["id"].as_str().unwrap(), "received"]);
+        if leave {
+            c.ok(sid, &["leave"]);
+            assert_eq!(h.state(&adapter), "pending");
+            c.ok("fixture:other", &["leave"]);
+        } else {
+            c.ok(sid, &["disconnect", "remote"]);
+        }
+        assert_eq!(h.state(&first), "unknown");
+        assert_eq!(h.state(&later), "cancelled");
+        assert_eq!(h.state(&adapter), "submitted");
+    }
+}
+
+#[test]
+fn revocation_distinguishes_an_unconfirmed_offer_from_the_rest_of_the_queue() {
+    let (h, c, _server) = pair();
+    let sid = "agy:one";
+    let first = h.ok(sid, &["send", "bob", "offered"]);
+    let second = h.ok(sid, &["send", "bob", "queued"]);
+    c.ok(sid, &["sync", "remote"]);
+    h.ok(sid, &["unshare", "work"]);
+    assert_eq!(h.state(&first), "unknown");
+    assert_eq!(h.state(&second), "cancelled");
+}
+
+#[test]
+fn a_refused_first_connection_does_not_reserve_the_session() {
+    let (_host, c, server) = pair();
+    drop(server);
+    let sid = "agy:new";
+    c.reject(sid, &["join", "remote", "--as", "reader"]);
+    c.ok(sid, &["join", "work", "--as", "reader"]);
+}
+
+#[test]
+fn unresolved_joins_are_inert_and_late_requests_cannot_resurrect_them() {
+    let (h, c, server) = pair();
+    let db = c.db();
+    let key: String = db
+        .query_row("SELECT credential FROM links", [], |r| r.get(0))
+        .unwrap();
+    let endpoint = format!("{}/v2/link", server.1);
+    for outcome in ["sync", "leave", "whoami", "lost-response"] {
+        let sid = format!("agy:{outcome}");
+        // This proxy path never reaches the host's join handler.
+        db.execute(
+            "UPDATE links SET endpoint=?",
+            [format!("{}/offline", server.1)],
+        )
+        .unwrap();
+        c.reject(&sid, &["join", "remote", "--as", outcome]);
+        c.reject(&sid, &["join", "work", "--as", outcome]);
+        let hook = c.agy_hook(&sid, "pre-invocation");
+        assert!(hook.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&hook.stdout).unwrap(),
+            json!({})
+        );
+        c.reject(&sid, &["listen", "--status"]);
+        let handle:String=db.query_row("SELECT handle FROM bindings b JOIN members m ON m.id=b.member WHERE m.session=? AND m.active",[&sid],|r|r.get(0)).unwrap();
+        db.execute("UPDATE links SET endpoint=?", [&endpoint])
+            .unwrap();
+        let delayed = || {
+            ureq::post(&endpoint).config().http_status_as_error(false).build()
+            .header("Authorization",format!("Bearer {key}"))
+            .send_json(json!({"op":"call","handle":handle,"harness":"agy","args":{"action":"join","alias":outcome}}))
+            .unwrap().status().as_u16()
+        };
+        match outcome {
+            "sync" => {
+                c.ok(&sid, &["sync", "remote"]);
+            }
+            "leave" => {
+                c.ok(&sid, &["leave"]);
+            }
+            "whoami" => c.reject(&sid, &["whoami"]),
+            _ => {
+                assert_eq!(delayed(), 200);
+                // A rejected retry says nothing about the first request.
+                db.execute("UPDATE links SET credential=?", [&"0".repeat(64)])
+                    .unwrap();
+                c.reject(&sid, &["join", "remote", "--as", outcome]);
+                c.reject(&sid, &["join", "work", "--as", outcome]);
+                db.execute("UPDATE links SET credential=?", [&key]).unwrap();
+                c.ok(&sid, &["sync", "remote"]);
+                assert_eq!(c.ok(&sid, &["whoami"])["alias"], outcome);
+                c.ok(&sid, &["leave"]);
+            }
+        }
+        c.ok(&sid, &["join", "work", "--as", outcome]);
+        assert_eq!(delayed(), 400);
+    }
+    assert_eq!(h.ok("agy:one", &["members"]).as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn loopback_import_preserves_uuid_without_suppressing_the_local_job() {
+    let d = Device::new();
+    let (a, b) = ("mock:author", "agy:reader");
+    d.ok(a, &["create", "work"]);
+    d.ok(a, &["join", "work", "--as", "author"]);
+    let (invite, _) = d.share(false);
+    let server = d.server();
+    d.ok(
+        b,
+        &[
+            "connect",
+            "local-copy",
+            "--server",
+            &server.1,
+            "--invite",
+            &invite,
+        ],
+    );
+    d.ok(b, &["join", "local-copy", "--as", "reader"]);
+    let message = d.ok(a, &["send", "reader", "same database"]);
+    let uuid = message["id"].as_str().unwrap();
+    assert_eq!(d.ok(b, &["sync", "local-copy"])["imported"], 1);
+    assert!(String::from_utf8_lossy(&d.hook(b).stdout).contains(uuid));
+    assert_eq!(d.ok(b, &["sync", "local-copy"])["imported"], 0);
+    let history = d.ok(a, &["history", "reader"]);
+    assert_eq!(history[0]["id"], uuid);
+    assert_eq!(history[0]["state"], "unknown");
+}
+
+#[test]
+fn old_notification_never_targets_a_new_host_for_the_same_session() {
+    let (host, client, _server) = pair();
+    let sid = "agy:one";
+    let old = host.ok(sid, &["send", "bob", "first host"]);
+    client.ok(sid, &["sync", "remote"]);
+    let old_id = old["id"].as_str().unwrap();
+    assert!(String::from_utf8_lossy(&client.hook(sid).stdout).contains(old_id));
+    client.ok(sid, &["leave"]);
+    client.ok("agy:other", &["join", "work", "--as", "alice"]);
+    client.ok(sid, &["join", "work", "--as", "bob"]);
+    let new = client.ok("agy:other", &["send", "bob", "second host"]);
+    let new_id = new["id"].as_str().unwrap();
+    assert_ne!(old_id, new_id);
+    assert_eq!(client.ok(sid, &["inbox", "--id", old_id]), json!([]));
+    client.reject(sid, &["reply", old_id, "private"]);
+    client.ok(sid, &["reply", new_id, "intended"]);
+    let history = client.ok("agy:other", &["history", "bob"]);
+    assert_eq!(history.as_array().unwrap().len(), 2);
+    assert_eq!(history[1]["reply_to"], new_id);
+    assert_eq!(history[1]["body"], "intended");
+}
+
+#[test]
+fn both_machines_can_host_and_receive_even_when_names_and_row_numbers_collide() {
     let (a, b, _first) = pair();
     let local = "agy:one";
     let second = "agy:two";
@@ -168,7 +386,7 @@ fn both_machines_can_host_and_receive_even_when_names_and_message_ids_collide() 
 
     let first = a.ok(local, &["send", "bob", "from A"]);
     let other = b.ok(second, &["send", "bob", "from B"]);
-    assert_eq!(first["id"], other["id"]);
+    assert_ne!(first["id"], other["id"]);
     for (client, sid, expected) in [(&a, second, "from B"), (&b, local, "from A")] {
         assert_eq!(client.ok(sid, &["sync", "remote"])["imported"], 1);
         let output: Value = serde_json::from_slice(&client.hook(sid).stdout).unwrap();
@@ -182,7 +400,7 @@ fn both_machines_can_host_and_receive_even_when_names_and_message_ids_collide() 
     b.reject(local, &["inbox"]);
     a.ok(
         second,
-        &["reply", &other["id"].to_string(), "still connected"],
+        &["reply", other["id"].as_str().unwrap(), "still connected"],
     );
     assert_eq!(
         b.ok(second, &["history", "bob"])[1]["body"],
@@ -195,8 +413,8 @@ fn durable_import_uses_host_ids_and_does_not_redeliver_after_receipt_loss() {
     let (h, c, _server) = pair();
     let sid = "agy:one";
     let sent = h.ok(sid, &["send", "bob", "offline"]);
-    let id = sent["id"].to_string();
-    assert_ne!(id, "1");
+    let id = sent["id"].as_str().unwrap().to_owned();
+    assert_eq!(uuid::Uuid::parse_str(&id).unwrap().get_version_num(), 4);
     // Only the originating machine owns this session despite identical IDs.
     assert_eq!(h.ok(sid, &["inbox", "--id", &id]), json!([]));
     assert_eq!(c.ok(sid, &["sync", "remote"])["imported"], 1);
@@ -247,14 +465,16 @@ fn manual_credentials_are_room_bound_and_revocation_is_immediate() {
             .unwrap_or(Value::Null);
         (status, v)
     };
-    assert_eq!(call("/v1/link", json!({"op":"connect"})).0, 401);
+    assert_eq!(call("/v1/link", json!({"op":"connect"})).0, 404);
+    assert_eq!(call("/v1/manual", json!({"action":"list"})).0, 404);
+    assert_eq!(call("/v2/link", json!({"op":"connect"})).0, 401);
     assert_eq!(
-        call("/v1/manual", json!({"action":"list"})).1,
+        call("/v2/manual", json!({"action":"list"})).1,
         json!([{"name":"work","members":2}])
     );
     assert_eq!(
         call(
-            "/v1/manual",
+            "/v2/manual",
             json!({"action":"join","name":"private","alias":"eve"})
         )
         .0,
@@ -262,7 +482,7 @@ fn manual_credentials_are_room_bound_and_revocation_is_immediate() {
     );
     assert_eq!(
         call(
-            "/v1/manual",
+            "/v2/manual",
             json!({"action":"join","name":"work","alias":"bot"})
         )
         .0,
@@ -271,6 +491,17 @@ fn manual_credentials_are_room_bound_and_revocation_is_immediate() {
     let sent = c.ok(sid, &["send", "bot", "manual check"]);
     assert_eq!(sent["state"], "manual");
     let req = |args: Value| json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"consortium","_meta":{"threadId":"one"},"arguments":args}});
+    for id in [
+        json!(2),
+        json!("2"),
+        json!("018f5097-4311-7a50-8965-2188013a8b21"),
+    ] {
+        assert_eq!(call("/v2/manual", json!({"action":"inbox","id":id})).0, 400);
+        assert_eq!(
+            call("/mcp", req(json!({"action":"reply","id":id,"body":"bad"}))).1["result"]["isError"],
+            true
+        );
+    }
     let (_, result) = call(
         "/mcp",
         req(json!({"action":"inbox","id":sent["id"],"session":"agy:one"})),
@@ -286,7 +517,7 @@ fn manual_credentials_are_room_bound_and_revocation_is_immediate() {
     );
     assert_eq!(
         call(
-            "/v1/manual",
+            "/v2/manual",
             json!({"action":"reply","id":sent["id"],"body":"reply"})
         )
         .0,
