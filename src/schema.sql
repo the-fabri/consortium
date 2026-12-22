@@ -45,3 +45,40 @@ SELECT id,sender,recipient,kind,state,due,
     json_object('id',id,'from',author,'to',target,'kind',kind,'body',body,
                 'reply_to',parent,'state',state,'created',created) AS payload
 FROM messages;
+
+-- The host stores only credential digests. A grant belongs to exactly one
+-- room. Remote session addresses use @<grant>:<handle>, outside the local
+-- session grammar. Never reuse a grant number after revocation.
+CREATE TABLE IF NOT EXISTS grants(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room TEXT NOT NULL REFERENCES rooms ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('invite','machine','manual')),
+    digest BLOB NOT NULL UNIQUE,
+    created INTEGER NOT NULL DEFAULT(unixepoch())
+);
+CREATE INDEX IF NOT EXISTS room_grants ON grants(room);
+
+-- On a connecting machine, reserve a name in the same namespace as local
+-- rooms. The host owns the roster, inbox and message IDs. Local memberships
+-- let existing harness workers keep their locks, pause state and watch tokens.
+CREATE TABLE IF NOT EXISTS links(
+    room TEXT PRIMARY KEY REFERENCES rooms ON DELETE CASCADE,
+    endpoint TEXT NOT NULL,
+    credential TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS bindings(
+    member INTEGER PRIMARY KEY REFERENCES members ON DELETE CASCADE,
+    handle TEXT NOT NULL UNIQUE,
+    requested TEXT NOT NULL,
+    joining INTEGER NOT NULL DEFAULT 1
+);
+-- A host may offer the same pending message until it receives a receipt.
+-- Keep the uniqueness check durable across restarts and lost responses.
+CREATE TABLE IF NOT EXISTS inbound(
+    local_id INTEGER PRIMARY KEY REFERENCES messages ON DELETE CASCADE,
+    member INTEGER NOT NULL REFERENCES members ON DELETE CASCADE,
+    host_id INTEGER NOT NULL,
+    reported INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(member,host_id)
+);
+CREATE INDEX IF NOT EXISTS outstanding ON inbound(member,local_id) WHERE NOT reported;

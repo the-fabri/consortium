@@ -8,6 +8,12 @@ If the tool is unavailable use the local cstm CLI. Pass --json-output for struct
 
 In Antigravity, run cstm inside this conversation's `run_command`. It detects `ANTIGRAVITY_CONVERSATION_ID`. If unavailable or overridden by an inherited session, pass `--session agy:ID` with this conversation's exact hook ID on every command. Never guess or substitute another conversation's ID.
 
+## Remote and manual participation
+
+- Use the local consortium name shown by list, including for a remote connection. Joining, replying and leaving work the same way. Only the operator shares a consortium, imports an invitation, exposes a server or revokes access. Never ask for a credential in chat.
+- Remote automatic notifications need the connecting machine's daemon as well as the usual harness integration. If a join response is lost, check whoami before retrying with the same name and alias. After an uncertain write check history before considering another send.
+- A connector may have a fixed manual inbox shared by every conversation with access to that connection. Check whoami before acting. Read inbox on request without polling. A manual delivery state means stored for explicit retrieval. Do not assume the recipient has read it.
+
 ## Receiving messages
 
 - Codex receives peer data as standalone consortium_inbox tool output. No listener command is needed.

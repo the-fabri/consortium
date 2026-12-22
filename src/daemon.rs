@@ -2,6 +2,7 @@ use crate::{Service, codex, home, platform, store};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     env, fs,
     process::{Command, Stdio},
     time::Duration,
@@ -58,6 +59,10 @@ pub async fn manage(action: Service) -> Result<Value> {
             let mut db = store::open()?;
             let mut timer = interval(Duration::from_millis(500));
             let mut jobs = tokio::task::JoinSet::new();
+            let mut sync_timer = interval(Duration::from_secs(2));
+            sync_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut syncing = HashSet::new();
+            let mut transfers = tokio::task::JoinSet::new();
             let shutdown = platform::shutdown(&dir);
             tokio::pin!(shutdown);
             loop {
@@ -65,9 +70,24 @@ pub async fn manage(action: Service) -> Result<Value> {
                     // Set up worker control before claiming any queued deliveries.
                     biased;
                     result = &mut shutdown => { result?; break; }
+                    _ = sync_timer.tick() => {
+                        for name in crate::remote::links(&db)? {
+                            if syncing.insert(name.clone()) {
+                                transfers.spawn_blocking(move || {
+                                    // Keep transient outages local to this connection.
+                                    // The operator can inspect errors with cstm sync.
+                                    let _ = crate::remote::sync(&name);
+                                    name
+                                });
+                            }
+                        }
+                    }
+                    Some(done) = transfers.join_next() => {
+                        syncing.remove(&done?);
+                    }
                     _ = timer.tick(), if jobs.len() < 8 => {
                         if let Some(job) = store::claim(&mut db, "codex", None)? {
-                            jobs.spawn(async move { (job.id, codex::deliver(&job).await) });
+                            jobs.spawn(async move { (job.row_id, codex::deliver(&job).await) });
                         }
                     }
                     Some(done) = jobs.join_next() => {

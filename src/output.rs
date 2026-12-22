@@ -279,7 +279,12 @@ fn roster(v: &Value, members: bool, s: &Style) -> String {
             text(&row["harness"])
         } else {
             let n = &row["members"];
-            format!("{n} {}", if n == 1 { "member" } else { "members" })
+            let count = format!("{n} {}", if n == 1 { "member" } else { "members" });
+            match row["location"].as_str() {
+                Some("remote") => "Remote".into(),
+                Some("shared") => format!("{count} · Shared"),
+                _ => count,
+            }
         };
         lines.push(format!(
             "    {}{pad}   {detail}",
@@ -330,6 +335,7 @@ fn messages(v: &Value, s: &Style, heading: &str) -> String {
             Some("pending") => s.warn("○ Pending"),
             Some("sending") => s.accent("↗ Sending"),
             Some("unknown") => s.warn("? Receipt unknown"),
+            Some("manual") => s.muted("Manual inbox"),
             Some("quiet") => s.muted("Inbox only"),
             Some("cancelled") => s.muted("× Cancelled"),
             _ => s.muted(&text(&row["state"])),
@@ -398,8 +404,13 @@ pub fn render(command: &Command, v: &Value) -> String {
             s.muted(&text(&v["session"]))
         ),
         Send { .. } | Reply { .. } => format!(
-            "{} Queued #{} for @{}",
+            "{} {} #{} for @{}",
             s.accent("↗"),
+            if v["state"] == "manual" {
+                "Saved to manual inbox"
+            } else {
+                "Queued"
+            },
             v["id"],
             text(&v["to"])
         ),
@@ -459,7 +470,57 @@ pub fn render(command: &Command, v: &Value) -> String {
             lines.push("  Binary and local data preserved.".into());
             lines.join("\n")
         }
-        Mcp | Acp | Adapter { .. } | Hook { .. } => {
+        Share { .. } => format!(
+            "{ok} Shared {} · {} #{} · saved to {}",
+            text(&v["shared"]),
+            text(&v["kind"]),
+            v["id"],
+            text(&v["file"])
+        ),
+        Shares => {
+            if items(v).is_empty() {
+                "No active grants.".into()
+            } else {
+                items(v)
+                    .iter()
+                    .map(|row| {
+                        format!(
+                            "  #{}   {}   {}   {}",
+                            row["id"],
+                            text(&row["name"]),
+                            text(&row["kind"]),
+                            timestamp(row)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        Unshare { .. } | Revoke { .. } => format!(
+            "{ok} Revoked {} grant(s) for {}",
+            v["revoked"],
+            text(&v["name"])
+        ),
+        Connect { .. } => format!(
+            "{ok} Connected {} as {}",
+            text(&v["host_name"]),
+            text(&v["connected"])
+        ),
+        Disconnect { .. } => format!(
+            "{ok} Disconnected {}{}",
+            text(&v["disconnected"]),
+            if v["local_only"] == true {
+                " locally · revoke the grant on the host"
+            } else {
+                ""
+            }
+        ),
+        Sync { .. } => format!(
+            "{ok} Synced {} · {} new item(s)",
+            text(&v["synced"]),
+            v["imported"]
+        ),
+        Mcp { .. } | Serve { .. } | Acp | Adapter { .. } | Hook { .. } => {
             unreachable!("protocol output is handled directly")
         }
     }

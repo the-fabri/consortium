@@ -19,7 +19,7 @@ pub(crate) fn validate(s: &str) -> Result<()> {
     );
     Ok(())
 }
-fn list(db: &Connection, sql: &str, args: impl Params) -> Result<Value> {
+pub(crate) fn list(db: &Connection, sql: &str, args: impl Params) -> Result<Value> {
     let mut q = db.prepare(sql)?;
     let rows = q.query_map(args, |r| r.get::<_, String>(0))?;
     let mut result = Vec::new();
@@ -54,12 +54,17 @@ fn event(db: &Connection, m: &Member, kind: Event, body: &str) -> Result<()> {
         FROM members WHERE active AND room=?5 AND id<>?1",params![m.id,m.alias,kind.name(),body,m.group])?;
     Ok(())
 }
-fn leave(db: &Connection, m: Member) -> Result<Value> {
-    db.execute("UPDATE members SET active=0 WHERE id=?", [m.id])?;
+// The host publishes the leave event. A client only retires its local queue.
+pub(crate) fn deactivate(db: &Connection, member: i64) -> Result<()> {
+    db.execute("UPDATE members SET active=0 WHERE id=?", [member])?;
     db.execute(
         "UPDATE messages SET state='cancelled' WHERE recipient=? AND state='pending'",
-        [m.id],
+        [member],
     )?;
+    Ok(())
+}
+fn leave(db: &Connection, m: Member) -> Result<Value> {
+    deactivate(db, m.id)?;
     event(db, &m, Event::Left, &m.alias)?;
     Ok(json!({"left":m.alias}))
 }
@@ -75,9 +80,14 @@ fn send(
         !body.trim().is_empty() && body.len() <= 65536,
         "expected 1-65536 bytes of nonblank text"
     );
-    db.execute("INSERT INTO messages(sender,recipient,author,target,kind,body,parent,state) VALUES(?,?,?,?,'dm',?,?,'pending')",
-        params![from.id,to.id,from.alias,to.alias,body,parent])?;
-    Ok(json!({"id":db.last_insert_rowid(),"to":to.alias,"state":"pending"}))
+    let (id, state) = db.query_row(
+        "INSERT INTO messages(sender,recipient,author,target,kind,body,parent,state)
+         SELECT ?1,?2,?3,?4,'dm',?5,?6,CASE WHEN harness IN ('manual','@manual') THEN 'manual' ELSE 'pending' END
+         FROM members WHERE id=?2 RETURNING id,state",
+        params![from.id, to.id, from.alias, to.alias, body, parent],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    )?;
+    Ok(json!({"id":id,"to":to.alias,"state":state}))
 }
 pub fn insert_member(
     db: &Connection,
@@ -97,10 +107,27 @@ pub fn insert_member(
     Ok(me.id)
 }
 
-pub fn execute(db: &mut Connection, sid: Option<&str>, cmd: Command) -> Result<Value> {
+pub(crate) fn retire(db: &Connection, member: i64) -> Result<()> {
+    let m = find(db, "id=?", [member])?;
+    leave(db, m)?;
+    Ok(())
+}
+
+pub fn local_id(sid: &str) -> Result<(&str, &str)> {
+    let (h, id) = sid.split_once(':').context("invalid session")?;
+    validate(h)?;
+    validate(id)?;
+    Ok((h, id))
+}
+
+// The caller owns the transaction, including any check of a remote grant.
+// Only the host constructs remote addresses. Local callers must use local_id.
+pub(crate) fn execute_in(
+    db: &rusqlite::Transaction<'_>,
+    actor: Option<(&str, &str)>,
+    cmd: Command,
+) -> Result<Value> {
     use Command::*;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let db = &*tx;
     let value = match cmd {
         Create { name } => {
             validate(&name)?;
@@ -110,7 +137,11 @@ pub fn execute(db: &mut Connection, sid: Option<&str>, cmd: Command) -> Result<V
         }
         List => list(
             db,
-            "SELECT json_object('name',name,'members',(SELECT count(*) FROM members WHERE room=name AND active)) FROM rooms ORDER BY name",
+            "SELECT CASE WHEN links.room IS NOT NULL THEN json_object('name',name,'location','remote')
+                WHEN EXISTS(SELECT 1 FROM grants WHERE room=name) THEN json_object('name',name,'location','shared','members',n)
+                ELSE json_object('name',name,'members',n) END
+                FROM (SELECT name,(SELECT count(*) FROM members WHERE room=name AND active) AS n FROM rooms)
+                LEFT JOIN links ON links.room=name ORDER BY name",
             [],
         )?,
         Delete {
@@ -125,10 +156,7 @@ pub fn execute(db: &mut Connection, sid: Option<&str>, cmd: Command) -> Result<V
         }
         Remove { name, alias } => leave(db, find(db, "room=? AND alias=?", [name, alias])?)?,
         other => {
-            let sid = sid.context("no session; supply --session codex:ID, agy:ID or claude:ID")?;
-            let (h, id) = sid.split_once(':').context("invalid session")?;
-            validate(h)?;
-            validate(id)?;
+            let (sid, h) = actor.context("no session; supply --session HARNESS:ID")?;
             if let Join { name, alias, .. } = other {
                 insert_member(db, sid, h, &name, &alias)?;
                 json!({"joined":name,"alias":alias})
@@ -140,7 +168,7 @@ pub fn execute(db: &mut Connection, sid: Option<&str>, cmd: Command) -> Result<V
                     Leave => leave(db, me)?,
                     Members => list(
                         db,
-                        "SELECT json_object('alias',alias,'harness',harness) FROM members WHERE active AND room=? ORDER BY alias",
+                        "SELECT json_object('alias',alias,'harness',ltrim(harness,'@')) FROM members WHERE active AND room=? ORDER BY alias",
                         [me.group],
                     )?,
                     Rename { alias } => {
@@ -184,6 +212,7 @@ pub fn execute(db: &mut Connection, sid: Option<&str>, cmd: Command) -> Result<V
                     Events { action } => {
                         match action {
                             Preference::Enable { event } => {
+                                ensure!(!matches!(h, "manual" | "@manual"), "manual inboxes do not wake automatically");
                                 db.execute(
                                     "INSERT OR IGNORE INTO preferences VALUES(?,?)",
                                     params![me.id, event.name()],
@@ -204,11 +233,12 @@ pub fn execute(db: &mut Connection, sid: Option<&str>, cmd: Command) -> Result<V
             }
         }
     };
-    tx.commit()?;
     Ok(value)
 }
 
 pub struct Job {
+    // id is visible to the recipient. row_id is only for local queue updates.
+    pub row_id: i64,
     pub id: i64,
     pub native: String,
     pub text: String,
@@ -344,21 +374,23 @@ pub fn claim_in(
         [],
     )?;
     let row = tx.query_row(
-        "SELECT e.id,m.session,e.payload FROM entries e JOIN members m ON m.id=e.recipient
+        "SELECT e.id,m.session,e.payload,coalesce(i.host_id,e.id) FROM entries e JOIN members m ON m.id=e.recipient
+      LEFT JOIN inbound i ON i.local_id=e.id
       WHERE m.active AND m.harness=?1 AND (?2 IS NULL OR m.id=?2)
         AND e.state='pending' AND e.due<=unixepoch()
         AND NOT EXISTS(SELECT 1 FROM messages prev WHERE prev.recipient=e.recipient AND prev.id<e.id AND prev.state IN ('sending','pending'))
       ORDER BY e.id LIMIT 1",
       params![harness,member],
-      |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))
+      |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?))
     ).optional()?;
-    let result = if let Some((id, sid, payload)) = row {
+    let result = if let Some((row_id, sid, payload, id)) = row {
         tx.execute(
             "UPDATE messages SET state='sending',due=unixepoch()+300 WHERE id=?",
-            [id],
+            [row_id],
         )?;
         let native = sid.split_once(':').context("missing harness")?.1.to_owned();
         let mut data: Value = serde_json::from_str(&payload)?;
+        data["id"] = json!(id);
         data.as_object_mut()
             .context("invalid message")?
             .remove("state");
@@ -370,6 +402,7 @@ pub fn claim_in(
             _ => "Membership event. No reply needed.".to_string(),
         };
         Some(Job {
+            row_id,
             id,
             native,
             text: format!(
@@ -394,6 +427,7 @@ pub fn finish(db: &Connection, id: i64, result: Outcome) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::execute;
     #[test]
     fn recovery_is_single_use_and_expires_if_another_listener_starts() -> Result<()> {
         let mut db = Connection::open_in_memory()?;

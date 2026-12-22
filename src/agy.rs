@@ -82,7 +82,7 @@ pub fn hook(action: Hook) -> Result<Value> {
     let mut db = store::open()?;
     if let Some(job) = fallback(&mut db, &sid)? {
         // The hook protocol has no receipt. Never re-send a returned continuation automatically.
-        store::finish(&db, job.id, Outcome::Unknown)?;
+        store::finish(&db, job.row_id, Outcome::Unknown)?;
         return Ok(json!({"decision":"continue","reason":job.text}));
     }
     Ok(json!({}))
@@ -188,9 +188,7 @@ pub async fn join_and_listen(
     let mut db = store::open()?;
     // Commit before contacting the harness. Keep this exact membership even if
     // the conversation leaves and rejoins while agentapi is responding.
-    let tx = db.transaction()?;
-    let member = store::insert_member(&tx, sid, "agy", name, alias)?;
-    tx.commit()?;
+    let member = crate::actions::join(&mut db, sid, name, alias)?;
     let _lock = start(&mut db, id, member, 0, None)
         .await
         .context("joined, but live delivery did not start; check whoami and listen --status")?;
@@ -252,13 +250,13 @@ async fn serve(mut db: rusqlite::Connection, sid: &str, id: &str, member: i64) -
     while store::membership(&db, sid)? == Some(member) && !store::listener_paused(&db, member)? {
         if let Some(job) = store::claim(&mut db, "agy", Some(member))? {
             if let Err(error) = check_connection(id).await {
-                store::finish(&db, job.id, Outcome::Retry)?;
+                store::finish(&db, job.row_id, Outcome::Retry)?;
                 return Err(error);
             }
             last_check = tokio::time::Instant::now();
             let result = notify(&job).await;
             let submitted = matches!(result, Outcome::Submitted);
-            store::finish(&db, job.id, result)?;
+            store::finish(&db, job.row_id, result)?;
             ensure!(
                 submitted,
                 "could not confirm Antigravity notification #{}; check the inbox and restart the listener",
@@ -336,10 +334,10 @@ pub async fn bridge() -> Result<()> {
                 for sid in &sessions{
                     if outstanding.values().any(|(_,id)|id==sid){continue}
                     if let Some(job)=fallback(&mut db,&format!("agy:{sid}"))?{
-                        let id=format!("cstm-{}-{}",std::process::id(),job.id);
+                        let id=format!("cstm-{}-{}",std::process::id(),job.row_id);
                         let msg=json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":job.text}]}});
                         line(&mut agent,&msg.to_string()).await?;
-                        outstanding.insert(id,(job.id,sid.clone()));
+                        outstanding.insert(id,(job.row_id,sid.clone()));
                     }
                 }
             }

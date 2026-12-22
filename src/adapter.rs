@@ -55,7 +55,7 @@ async fn deliver(path: &Path, job: &Job) -> Outcome {
 pub async fn run(harness: &str, executable: &Path) -> Result<()> {
     store::validate(harness)?;
     ensure!(
-        !matches!(harness, "codex" | "agy" | "claude"),
+        !matches!(harness, "codex" | "agy" | "claude" | "manual"),
         "reserved harness"
     );
     let path = executable.canonicalize()?;
@@ -66,7 +66,7 @@ pub async fn run(harness: &str, executable: &Path) -> Result<()> {
             let result = timeout(Duration::from_secs(30), deliver(&path, &job))
                 .await
                 .unwrap_or(Outcome::Unknown);
-            store::finish(&db, job.id, result)?;
+            store::finish(&db, job.row_id, result)?;
         } else {
             sleep(Duration::from_millis(500)).await;
         }

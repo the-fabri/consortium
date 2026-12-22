@@ -37,6 +37,10 @@ pub fn private(dir: &Path) -> Result<bool> {
     if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Ok(false);
     }
+    private_file(dir)
+}
+
+pub fn private_file(dir: &Path) -> Result<bool> {
     let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut token = null_mut();
     // TOKEN_USER and its SID are returned together. Keep the aligned buffer alive

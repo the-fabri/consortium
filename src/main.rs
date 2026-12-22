@@ -1,3 +1,4 @@
+mod actions;
 mod adapter;
 mod agy;
 mod claude;
@@ -6,6 +7,7 @@ mod daemon;
 mod mcp;
 mod output;
 mod platform;
+mod remote;
 mod setup;
 mod store;
 
@@ -18,7 +20,7 @@ use std::{env, fs, path::PathBuf};
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// codex:THREAD_ID, agy:SESSION_ID or claude:SESSION_ID (auto-detected in supported harnesses)
+    /// HARNESS:ID such as manual:desk (auto-detected for Codex, Antigravity and Claude Code)
     #[arg(long, global = true)]
     session: Option<String>,
     /// Print machine-readable JSON instead of the terminal view
@@ -32,7 +34,7 @@ struct Cli {
 enum Command {
     /// Create a named consortium
     Create { name: String },
-    /// List local consortia and participant counts
+    /// List local consortia and registered remote connections
     List,
     /// Delete a consortium and its stored messages
     Delete {
@@ -88,7 +90,7 @@ enum Command {
         #[command(subcommand)]
         action: Preference,
     },
-    /// Manage the Codex delivery worker
+    /// Manage the Codex delivery and remote synchronization worker
     Daemon { action: Service },
     /// Run a delivery worker for a custom harness using a JSON-RPC executable
     Adapter {
@@ -99,8 +101,53 @@ enum Command {
     Acp,
     /// Print workspace hooks.json, or handle a hook from stdin
     Hook { action: Hook },
-    /// Serve session-bound Codex MCP tools over stdio
-    Mcp,
+    /// Serve MCP over stdio (defaults to Codex thread identity)
+    Mcp {
+        /// Bind a trusted launcher to one custom session, e.g. manual:desk
+        #[arg(long, conflicts_with = "credential")]
+        bind: Option<String>,
+        /// Host-side file for a single manual participant in a shared room
+        #[arg(long)]
+        credential: Option<PathBuf>,
+    },
+    /// Create a single-use machine invitation or a manual inbox credential
+    Share {
+        name: String,
+        /// Write the secret to a new private file
+        #[arg(long)]
+        out: PathBuf,
+        /// Issue a reusable credential for one shared manual inbox
+        #[arg(long)]
+        manual: bool,
+    },
+    /// List grants without revealing credentials
+    Shares,
+    /// Revoke one grant and retire its remote participants
+    Revoke { name: String, id: i64 },
+    /// Revoke all grants and remote participants in one consortium
+    Unshare { name: String },
+    /// Run the sharing server in the foreground on a loopback address
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7477")]
+        listen: std::net::SocketAddr,
+    },
+    /// Register a remote consortium under a local name (does not join)
+    Connect {
+        name: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        invite: PathBuf,
+    },
+    /// Retire this connection and its memberships
+    Disconnect {
+        name: String,
+        /// Remove only the local registration when the host is unavailable
+        #[arg(long)]
+        forget: bool,
+    },
+    /// Exchange pending notifications and receipts once (also done by the daemon)
+    Sync { name: String },
     /// Install skill and integrations for the specified harness or all
     Setup {
         harness: Option<Harness>,
@@ -228,7 +275,19 @@ async fn run(cli: Cli) -> Result<()> {
     let result = match cli.command.clone() {
         Command::Daemon { action } => daemon::manage(action).await?,
         Command::Install => install()?,
-        Command::Mcp => return mcp::serve(),
+        Command::Mcp { bind, credential } => return mcp::serve(bind, credential),
+        Command::Serve { listen } => return remote::serve(listen, cli.json_output).await,
+        Command::Share { name, out, manual } => remote::share(&name, &out, manual)?,
+        Command::Shares => remote::shares()?,
+        Command::Revoke { name, id } => remote::revoke(&name, Some(id))?,
+        Command::Unshare { name } => remote::revoke(&name, None)?,
+        Command::Connect {
+            name,
+            server,
+            invite,
+        } => remote::connect(&name, &server, &invite)?,
+        Command::Disconnect { name, forget } => remote::disconnect(&name, forget)?,
+        Command::Sync { name } => remote::sync(&name)?,
         Command::Setup { harness, service } => setup::apply(harness, service)?,
         Command::Doctor => setup::doctor().await?,
         Command::Uninstall => setup::uninstall()?,
@@ -276,7 +335,7 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 agy::listen(session.as_deref(), status, stop, recover.as_deref()).await?
             } else {
-                store::execute(&mut store::open()?, session.as_deref(), cmd)?
+                actions::execute(&mut store::open()?, session.as_deref(), cmd)?
             }
         }
     };
