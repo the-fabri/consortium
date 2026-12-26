@@ -357,10 +357,30 @@ fn agy_join_uses_current_conversation_and_preserves_membership_on_startup_failur
 #[test]
 #[cfg(unix)]
 fn acp_preserves_session_updates_and_never_retries_after_progress() {
+    let update = serde_json::json!({"jsonrpc":"2.0","method":"session/update",
+        "params":{"sessionId":"target","update":{"sessionUpdate":"agent_message_chunk"}}});
+    check_acp_progress(update, "unknown");
+    let write = |sid| {
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"fs/write_text_file",
+        "params":{"sessionId":sid,"path":"/example.txt","content":"test"}})
+    };
+    check_acp_progress(write("target"), "unknown");
+    check_acp_progress(write("unrelated"), "pending");
+    check_acp_progress(
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"terminal/create",
+        "params":{"sessionId":"target","command":"example"}}),
+        "unknown",
+    );
+}
+
+#[cfg(unix)]
+fn check_acp_progress(progress: Value, expected: &str) {
     use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
     let dir = tempfile::tempdir().unwrap();
     let agy = dir.path().join("agy");
-    fs::write(&agy,r#"#!/bin/sh
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
 set -eu
 test "$1" = acp
 IFS= read -r open
@@ -368,9 +388,11 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"target"}}'
 IFS= read -r prompt
 key=$(printf '%s' "$prompt" | /usr/bin/sed -n 's/.*"id":"\(cstm-[0-9a-f-]*\)".*/\1/p')
 test -n "$key"
-echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"target","update":{"sessionUpdate":"agent_message_chunk"}}}'
+printf '%s\n' "$PROGRESS"
 printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32602,"message":"late error"}}\n' "$key"
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
     let sender = |args: &[&str]| run(&dir, "mock:source", args);
     sender(&["create", "room"]);
@@ -380,6 +402,7 @@ printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32602,"message":"late error"
     let mut bridge = Command::new(env!("CARGO_BIN_EXE_cstm"))
         .env("CSTM_HOME", dir.path().join("state"))
         .env("PATH", dir.path())
+        .env("PROGRESS", progress.to_string())
         .arg("acp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -405,8 +428,11 @@ printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32602,"message":"late error"
     assert!(output.status.success());
     let lines = String::from_utf8(output.stdout).unwrap();
     assert_eq!(lines.lines().count(), 2);
-    assert!(lines.contains("session/update"));
-    assert_eq!(sender(&["history", "target"])[0]["state"], "unknown");
+    assert_eq!(
+        serde_json::from_str::<Value>(lines.lines().nth(1).unwrap()).unwrap(),
+        progress
+    );
+    assert_eq!(sender(&["history", "target"])[0]["state"], expected);
 }
 
 #[test]
@@ -484,7 +510,13 @@ fn agy_listener_is_scoped_and_never_puts_peer_text_in_notifications() {
 set -eu
 test "$1" = agentapi
 case "$2" in
-  get-conversation-metadata) test -f "$CSTM_HOME/connected"; echo '{}' ;;
+  get-conversation-metadata)
+    test -f "$CSTM_HOME/connected"
+    if test -f "$CSTM_HOME/hold"; then
+      : > "$CSTM_HOME/checking"
+      while test -f "$CSTM_HOME/hold"; do /bin/sleep 0.02; done
+    fi
+    echo '{}' ;;
   send-message) echo "$@" >> "$CSTM_HOME/notices"; test ! -f "$CSTM_HOME/ambiguous" ;;
   *) exit 1 ;;
 esac
@@ -575,14 +607,30 @@ esac
     let mut child = listener.spawn().unwrap();
     wait_until(|| b(&["listen", "--status"])["listening"] == true);
     assert_eq!(b(&["listen", "--status"])["paused"], false);
+    // Hold agentapi after the listener has claimed a DM. The same session
+    // and alias will both be valid again when the metadata check completes.
+    fs::write(state.join("hold"), "").unwrap();
+    a(&["send", "target", "before leave"]);
+    // Do not wait for the previous offline attempt's five-second backoff.
+    rusqlite::Connection::open(state.join("state.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE messages SET due=0 WHERE uuid=? AND state='pending'",
+            [&offline],
+        )
+        .unwrap();
+    wait_until(|| state.join("checking").exists());
+    let before = fs::read(state.join("notices")).unwrap();
     b(&["leave"]);
     b(&["join", "trial", "--as", "target"]);
+    fs::remove_file(state.join("hold")).unwrap();
     let next = a(&["send", "target", "new membership"])["id"]
         .as_str()
         .unwrap()
         .to_owned();
     wait_until(|| child.try_wait().unwrap().is_some());
     assert!(child.wait().unwrap().success());
+    assert_eq!(fs::read(state.join("notices")).unwrap(), before);
     assert_eq!(b(&["inbox", "--id", &next])[0]["state"], "pending");
     fs::write(state.join("ambiguous"), "").unwrap();
     assert!(!listener.output().unwrap().status.success());
@@ -708,6 +756,19 @@ fn claude_replaces_old_waiter_and_stops_on_session_end_or_leave() {
     assert!(finish_hook(first, 0).is_empty());
     assert!(finish_hook(claude_hook(&dir, "SessionEnd", "one"), 0).is_empty());
     assert!(finish_hook(second, 0).is_empty());
+    // A failed remote leave hides this membership from the delivery view.
+    // SessionEnd must still cancel the old waiter before sync can resume it.
+    let paused = start();
+    db.execute_batch(
+        "INSERT INTO bindings(member,handle,requested,joining)
+         SELECT id,'handle',alias,0 FROM members WHERE active;
+         INSERT INTO departures(member) SELECT member FROM bindings;",
+    )
+    .unwrap();
+    assert!(finish_hook(claude_hook(&dir, "SessionEnd", "one"), 0).is_empty());
+    assert!(finish_hook(paused, 0).is_empty());
+    db.execute_batch("DELETE FROM departures; DELETE FROM bindings;")
+        .unwrap();
     let third = start();
     c(&["leave"]);
     c(&["join", "room", "--as", "bob"]);

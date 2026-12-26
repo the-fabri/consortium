@@ -16,17 +16,28 @@ use tokio_tungstenite::{
 
 #[tokio::test]
 async fn local_worker_checks_identity_and_sends_authenticated_tool_output() {
-    deliver(None).await;
+    deliver(Scenario::Accepted).await;
 }
 
 #[tokio::test]
 async fn progress_before_an_error_prevents_another_turn() {
-    deliver(Some((-32603, true, "unknown"))).await;
-    deliver(Some((-32602, true, "unknown"))).await;
-    deliver(Some((-32602, false, "pending"))).await;
+    deliver(Scenario::Error(-32603, true, "unknown")).await;
+    deliver(Scenario::Error(-32602, true, "unknown")).await;
+    deliver(Scenario::Error(-32602, false, "pending")).await;
 }
 
-async fn deliver(failure: Option<(i32, bool, &str)>) {
+#[tokio::test]
+async fn leaving_during_thread_read_prevents_a_turn_in_the_next_consortium() {
+    deliver(Scenario::Rejoin).await;
+}
+
+enum Scenario {
+    Accepted,
+    Error(i32, bool, &'static str),
+    Rejoin,
+}
+
+async fn deliver(scenario: Scenario) {
     let home = tempfile::tempdir().unwrap();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", server.local_addr().unwrap());
@@ -62,7 +73,7 @@ async fn deliver(failure: Option<(i32, bool, &str)>) {
     };
 
     timeout(Duration::from_secs(10), async {
-        if failure.is_none() {
+        if matches!(scenario, Scenario::Accepted) {
             // Stop while the WebSocket handshake is waiting. No turn could
             // have begun. Immediate restart must still deliver this job.
             let mut child = start();
@@ -90,9 +101,17 @@ async fn deliver(failure: Option<(i32, bool, &str)>) {
                 "initialized" => continue,
                 "thread/read" => {
                     assert_eq!(data["params"]["threadId"], "abc");
+                    if matches!(scenario, Scenario::Rejoin) {
+                        assert_eq!(run(target, &["inbox"])[0]["state"], "sending");
+                        run(target, &["leave"]);
+                        run(target, &["create", "second"]);
+                        run(target, &["join", "second", "--as", "target"]);
+                        assert_eq!(run(target, &["inbox"]), json!([]));
+                    }
                     json!({"thread":{"id":"abc","status":{"type":"idle"}}})
                 }
                 "turn/start" => {
+                    assert!(!matches!(scenario, Scenario::Rejoin));
                     let p = &data["params"];
                     assert_eq!(p["threadId"], "abc");
                     assert_eq!(p["input"], json!([]));
@@ -102,7 +121,7 @@ async fn deliver(failure: Option<(i32, bool, &str)>) {
                             .unwrap()
                             .contains("review this")
                     );
-                    if let Some((code, progress, _)) = failure {
+                    if let Scenario::Error(code, progress, _) = scenario {
                         if progress {
                             ws.send(Message::text(
                                 json!({"method":"turn/started","params":{"threadId":"abc"}})
@@ -143,17 +162,30 @@ async fn deliver(failure: Option<(i32, bool, &str)>) {
                 break;
             }
         }
-        assert_eq!(
-            methods,
-            ["initialize", "initialized", "thread/read", "turn/start"]
-        );
-        while run(target, &["inbox"])[0]["state"] == "sending" {
-            sleep(Duration::from_millis(30)).await;
+        if matches!(scenario, Scenario::Rejoin) {
+            assert_eq!(methods, ["initialize", "initialized", "thread/read"]);
+            let db = rusqlite::Connection::open(home.path().join("state/state.sqlite")).unwrap();
+            let state: String = db
+                .query_row("SELECT state FROM messages WHERE kind='dm'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(state, "cancelled");
+        } else {
+            assert_eq!(
+                methods,
+                ["initialize", "initialized", "thread/read", "turn/start"]
+            );
+            while run(target, &["inbox"])[0]["state"] == "sending" {
+                sleep(Duration::from_millis(30)).await;
+            }
+            let expected = if let Scenario::Error(_, _, state) = scenario {
+                state
+            } else {
+                "submitted"
+            };
+            assert_eq!(run(target, &["inbox"])[0]["state"], expected);
         }
-        assert_eq!(
-            run(target, &["inbox"])[0]["state"],
-            failure.map_or("submitted", |f| f.2)
-        );
         if let Some(mut stopping) = stop {
             assert!(stopping.wait().await.unwrap().success());
         } else {

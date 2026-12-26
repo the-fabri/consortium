@@ -249,12 +249,15 @@ async fn serve(mut db: rusqlite::Connection, sid: &str, id: &str, member: i64) -
     // there is no traffic, and recheck before every send to keep offline DMs.
     let mut last_check = tokio::time::Instant::now();
     while store::membership(&db, sid)? == Some(member) && !store::listener_paused(&db, member)? {
-        if let Some(job) = store::claim(&mut db, "agy", Some(member))? {
+        if let Some(preparation) = store::prepare(&mut db, "agy", Some(member))? {
             if let Err(error) = check_connection(id).await {
-                store::finish(&db, job.row_id, Outcome::Retry)?;
+                preparation.defer(&db)?;
                 return Err(error);
             }
             last_check = tokio::time::Instant::now();
+            let Some(job) = preparation.start(&db)? else {
+                continue;
+            };
             let result = notify(&job).await;
             let submitted = matches!(result, Outcome::Submitted);
             store::finish(&db, job.row_id, result)?;
@@ -338,12 +341,14 @@ pub async fn bridge() -> Result<()> {
             resp=responses.next_line()=>{
                 let Some(s)=resp? else{break};
                 let v:Value=serde_json::from_str(&s)?;
-                if matches!(v["method"].as_str(),Some("session/update"|"session/request_permission")){
-                    for prompt in outstanding.values_mut(){
-                        if v["params"]["sessionId"]==prompt.session {
-                            prompt.progressed=true;
-                        }
-                    }
+                // A session-scoped agent request (including fs/*, terminal/*
+                // and extensions) can have effects before any session/update.
+                // Mark it before forwarding it to the editor.
+                if v["method"].is_string()
+                    && let Some(session) = v["params"]["sessionId"].as_str()
+                    && let Some(prompt) = outstanding.values_mut().find(|p| p.session == session)
+                {
+                    prompt.progressed = true;
                 }
                 if v.get("method").is_none(){
                     if let Some(prompt)=v["id"].as_str().and_then(|k|outstanding.remove(k)){

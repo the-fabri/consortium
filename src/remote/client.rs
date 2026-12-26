@@ -39,10 +39,19 @@ fn endpoint(url: &str) -> Result<String> {
 // Only a definitely unsent or rejected first attempt can release a join
 // without reconciling the handle with the host.
 #[derive(Debug)]
-struct Rejected(String);
+enum Rejected {
+    Unsent,
+    Unauthorized,
+    ByHost(String),
+}
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "remote: {}", self.0)
+        let reason = match self {
+            Self::Unsent => "could not connect to server",
+            Self::Unauthorized => "invalid or revoked grant; check the server and invitation",
+            Self::ByHost(reason) => reason,
+        };
+        write!(f, "remote: {reason}")
     }
 }
 impl std::error::Error for Rejected {}
@@ -68,7 +77,7 @@ fn request(url: &str, key: &str, body: &Value) -> Result<Value> {
                 _ => false,
             };
             if unsent {
-                anyhow::Error::new(Rejected("could not connect to server".into()))
+                anyhow::Error::new(Rejected::Unsent)
             } else {
                 anyhow::anyhow!(
                     "cannot confirm remote request; check connection and history before retrying"
@@ -88,7 +97,7 @@ fn request(url: &str, key: &str, body: &Value) -> Result<Value> {
                 let message = result["error"]
                     .as_str()
                     .context("unconfirmed remote request")?;
-                bail!(Rejected(
+                bail!(Rejected::ByHost(
                     message
                         .chars()
                         .filter(|c| !c.is_control())
@@ -98,9 +107,7 @@ fn request(url: &str, key: &str, body: &Value) -> Result<Value> {
             }
             Ok(result)
         }
-        401 => bail!(Rejected(
-            "invalid or revoked grant; check the server and invitation".into()
-        )),
+        401 => bail!(Rejected::Unauthorized),
         status => bail!("unexpected server status {status}; check history before retrying"),
     }
 }
@@ -124,6 +131,26 @@ impl Link {
 
     pub fn post(&self, body: &Value) -> Result<Value> {
         request(&self.endpoint, &self.key, body)
+    }
+
+    fn depart(
+        &self,
+        db: &mut Connection,
+        member: Option<i64>,
+        mut request: Value,
+    ) -> Result<Value> {
+        sync::prepare_departure(db, self, member, &mut request)?;
+        self.post(&request).map_err(|e| {
+            // A rejection such as cancellation by sync is a definite result.
+            // Advising a retry could undo the user's decision to resume.
+            if matches!(e.downcast_ref::<Rejected>(), Some(Rejected::ByHost(_))) {
+                e
+            } else if member.is_some() {
+                e.context("leave unconfirmed; retry leave or sync to resume delivery")
+            } else {
+                e.context("disconnect unconfirmed; retry or sync to resume. Use --forget only if the host is unavailable or the grant was revoked")
+            }
+        })
     }
 
     pub fn current(&self, db: &Connection) -> Result<bool> {
@@ -172,10 +199,7 @@ pub fn disconnect(name: &str, forget: bool) -> Result<Value> {
     let mut db = store::open()?;
     let link = Link::load(&db, name)?;
     if !forget {
-        let receipts = sync::depart(&mut db, &link, None)?;
-        let reply = link
-            .post(&json!({"op":"disconnect","receipts":receipts}))
-            .context("disconnect unconfirmed; retry or sync to resume. Use --forget only if the host is unavailable or the grant was revoked")?;
+        let reply = link.depart(&mut db, None, json!({"op":"disconnect"}))?;
         ensure!(reply["disconnected"] == true, "disconnect not confirmed");
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -210,6 +234,17 @@ pub fn route(db: &Connection, actor: Option<(&str, &str)>, cmd: &Command) -> Res
     let Some((sid, h)) = actor else {
         return Ok(None);
     };
+    if let Command::Join { name, .. } = cmd {
+        // A disconnect also covers sessions that have not joined yet.
+        ensure!(
+            !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM links WHERE room=? AND disconnecting)",
+                [name],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "disconnect unconfirmed; retry disconnect or sync before joining"
+        );
+    }
     let binding = db
         .query_row(
             "SELECT m.room,m.id,b.handle,b.joining FROM members m JOIN bindings b ON b.member=m.id
@@ -336,12 +371,9 @@ impl Route {
     }
     pub fn execute(self, db: &mut Connection, cmd: Command) -> Result<Value> {
         let args = actions::encode(&cmd)?;
-        let mut request =
-            json!({"op":"call","handle":self.handle,"harness":self.harness,"args":args});
-        if matches!(cmd, Command::Leave) {
-            request["receipts"] = sync::depart(db, &self.link, Some(self.member))?;
-        }
+        let request = json!({"op":"call","handle":self.handle,"harness":self.harness,"args":args});
         let result = match &cmd {
+            Command::Leave => self.link.depart(db, Some(self.member), request),
             Command::Inbox { id: None, page } | Command::History { page, .. }
                 if !page.requested() =>
             {
@@ -360,11 +392,6 @@ impl Route {
         );
         let value = match result {
             Err(e) => {
-                if matches!(cmd, Command::Leave) {
-                    return Err(
-                        e.context("leave unconfirmed; retry leave or sync to resume delivery")
-                    );
-                }
                 if matches!(cmd, Command::Join { .. }) {
                     let attempts: i64 = tx.query_row(
                         "SELECT joining FROM bindings WHERE member=?",

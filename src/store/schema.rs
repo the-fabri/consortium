@@ -4,6 +4,8 @@ use rusqlite::{Connection, TransactionBehavior};
 use std::time::Duration;
 use uuid::Uuid;
 
+const CURRENT: i64 = 3;
+
 pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
     db.busy_timeout(Duration::from_secs(3))?;
     db.pragma_update(None, "foreign_keys", true)?;
@@ -14,25 +16,39 @@ pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
         rusqlite::functions::FunctionFlags::SQLITE_UTF8,
         |_| Ok(Uuid::new_v4().to_string()),
     )?;
-    if schema_current(db)? {
+    if version(db)? == CURRENT {
         return Ok(());
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !schema_current(&tx)? {
-        migrate(&tx)?;
-        tx.pragma_update(None, "user_version", 2)?;
+    let previous = version(&tx)?;
+    if previous != CURRENT {
+        // Sharing tables can also exist in the unversioned preview.
+        if tx.table_exists(None, "grants")? {
+            tx.execute_batch(
+                "ALTER TABLE grants ADD COLUMN resumed_through INTEGER NOT NULL DEFAULT -1;
+                 ALTER TABLE links ADD COLUMN departure_seq INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE links ADD COLUMN disconnecting INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if previous == 0 {
+            migrate(&tx)?;
+        } else {
+            // Existing sending rows may already have reached their harness.
+            tx.execute_batch("ALTER TABLE messages ADD COLUMN preparation TEXT;")?;
+        }
+        tx.pragma_update(None, "user_version", CURRENT)?;
     }
     tx.commit()?;
     Ok(())
 }
 
-fn schema_current(db: &Connection) -> Result<bool> {
+fn version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        matches!(version, 0 | 2),
+        matches!(version, 0 | 2 | CURRENT),
         "unsupported database version {version}"
     );
-    Ok(version == 2)
+    Ok(version)
 }
 
 // Both the original local DB and the pre-release sharing DB were unversioned.
@@ -104,7 +120,7 @@ mod tests {
         // Simulate a broken foreign key that fails after renaming the tables.
         db.execute("UPDATE messages SET recipient=999 WHERE id=17", [])?;
         assert!(initialize(&mut db).is_err());
-        assert!(!schema_current(&db)?);
+        assert_eq!(version(&db)?, 0);
         assert!(!db.table_exists(None, "messages_v1")?);
         assert_eq!(
             db.query_row("SELECT parent FROM entries WHERE id=17", [], |r| r
@@ -113,7 +129,48 @@ mod tests {
         );
         db.execute("UPDATE messages SET recipient=1 WHERE id=17", [])?;
         initialize(&mut db)?;
-        assert!(schema_current(&db)?);
+        assert_eq!(version(&db)?, CURRENT);
+        Ok(())
+    }
+
+    #[test]
+    fn v2_upgrade_preserves_pauses_and_does_not_replay_in_flight_messages() -> Result<()> {
+        let mut db = original_database()?;
+        initialize(&mut db)?;
+        db.execute_batch(
+            "ALTER TABLE messages DROP COLUMN preparation;
+             ALTER TABLE grants DROP COLUMN resumed_through;
+             ALTER TABLE links DROP COLUMN departure_seq;
+             ALTER TABLE links DROP COLUMN disconnecting;
+             PRAGMA user_version=2;
+             UPDATE messages SET state='sending' WHERE id=17;
+             INSERT INTO grants(room,kind,digest) VALUES('r','machine',x'01');
+             INSERT INTO rooms VALUES('remote');
+             INSERT INTO links VALUES('remote','http://localhost/v2/link','key');
+             INSERT INTO members(room,alias,session,harness) VALUES('remote','c','agy:c','agy');
+             INSERT INTO bindings(member,handle,requested,joining) VALUES(3,'handle','c',0);
+             INSERT INTO departures(member) VALUES(3);",
+        )?;
+        let id = |db: &Connection| {
+            db.query_row("SELECT uuid FROM messages WHERE id=17", [], |r| {
+                r.get::<_, String>(0)
+            })
+        };
+        let before = id(&db)?;
+        initialize(&mut db)?;
+        assert_eq!(version(&db)?, CURRENT);
+        assert_eq!(id(&db)?, before);
+        assert!(claim(&mut db, "codex", None)?.is_none());
+        let state: String =
+            db.query_row("SELECT state FROM messages WHERE id=17", [], |r| r.get(0))?;
+        assert_eq!(state, "unknown");
+        assert!(crate::store::membership(&db, "agy:c")?.is_none());
+        let defaults: (i64, i64, bool) = db.query_row(
+            "SELECT resumed_through,departure_seq,disconnecting FROM grants,links",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(defaults, (-1, 0, false));
         Ok(())
     }
 

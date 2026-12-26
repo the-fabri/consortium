@@ -40,11 +40,23 @@ POST JSON with `Authorization: Bearer <secret>`. Use TLS at the proxy or a priva
 | Operation | Input | Response |
 | --- | --- | --- |
 | `connect` | Invitation, `{"op":"connect"}` | Host room name and new secret in `key`. The invitation no longer works. |
-| `call` | Machine key, `op`, `handle`, `harness`, `args` | Participant result. Join targets the granted room. |
+| `call` | Machine key, `op`, `handle`, `harness`, `args`. Leave also carries `departure` and any final `receipts`. | Participant result. Join targets the granted room. |
 | `sync` | Machine key, `op`, `entries` | One entry per handle, in request order |
-| `disconnect` | Machine key, `op` and any final `receipts` | `{"disconnected":true}` |
+| `resume` | Machine key, `op`, `through` | `{"resumed_through":N}` |
+| `disconnect` | Machine key, `op`, `departure` and any final `receipts` | `{"disconnected":true}` |
 
-Before a normal leave or disconnect, the client pauses new claims and snapshots unreported results. A top-level `receipts` array contains `handle`, `id` and `state` for each result. A leave can only report its own handle. An unclaimed job is `cancelled`, an in-flight attempt is `unknown`, and a completed attempt keeps its result. The host applies these receipts and retires memberships atomically. Forced revocation labels an outstanding offer without a receipt `unknown`. An explicit sync resolves an interrupted departure.
+### Leaving and resuming delivery
+
+For each leave or disconnect attempt, including retries, the client increments a positive `departure` sequence on the link. In the same transaction it pauses new deliveries, invalidates workers still checking the harness and snapshots outstanding results. A disconnect also blocks joins on the link, even with no active memberships. A top-level `receipts` array contains `handle`, `id` and `state` for each result. A leave can only report its own handle. An unsent job is `cancelled`, a send already in flight is `unknown`, and a completed attempt keeps its result.
+
+An explicit `cstm sync` snapshots the paused memberships and the latest sequence together. If a departure is unresolved, the client first sends `resume` with that sequence in `through`. The host serializes both operations in its grant transaction.
+
+- If departure commits first, the host has applied the receipts and retired the affected memberships. Sync returns them as inactive. A completed disconnect revokes the grant, so further requests fail with HTTP 401.
+- If resumption commits first, the host remembers the highest confirmed sequence per grant. It rejects any later arrival at or below that number with HTTP 400 before applying receipts or changing membership. A fresh departure uses a higher number.
+
+The client requires `resumed_through >= through` before resuming. It also checks each membership against the original local pause before applying its sync response. A newer pause takes precedence. Automatic polls skip paused memberships and never send `resume`. Forced revocation leaves any unconfirmed offer in `unknown`.
+
+### Normal delivery
 
 ```mermaid
 sequenceDiagram
@@ -67,6 +79,8 @@ A batch contains at most 16 entries. Each has a `handle` and may include `holdin
 The client imports the response and records receipt acceptance atomically, rechecking that the link and local membership still exist. A unique constraint prevents duplicate delivery on a repeated offer. If a receipt response is lost, the same receipt is harmless. This is not a guarantee that a model has read the message. The server cannot recall copies already transferred, and the design assumes one durable client database per machine credential. Do not clone an active client database onto another machine.
 
 ## Upgrading old queues
+
+SQLite schema version 3 adds a token for pre-send checks and the departure fields. On upgrade from schema 2, existing UUIDs are unchanged. Existing `sending` rows have no token and expire as `unknown`. HTTP remains on v2. Earlier v2 clients omitted `departure`, which the host treats as sequence zero until a `resume` covers it. Older hosts cannot confirm `resume`, so a new client keeps interrupted departures paused. Upgrade both ends together.
 
 Stop all old writers and back up the private state before the [upgrade](sharing.md). The first open rebuilds unversioned queue tables in one transaction, assigns UUIDs on the host, resolves reply links there and updates stored link paths. Only v2 link and manual routes are served. The first sync compares a previously unreported v1 import to the host's pending head using a per-handle fingerprint of the old queue position. A match restores the authoritative UUID and parent on the existing local row while retaining its delivery state. A mismatch means the host advanced before the upgrade. No lookup, reply or receipt accepts a numeric ID. This also handles identical bodies created in the same second.
 

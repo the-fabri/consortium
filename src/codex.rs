@@ -153,7 +153,7 @@ async fn rpc(ws: &mut Socket, id: u32, method: &str, params: Value) -> Result<(V
     }
     bail!("App Server disconnected")
 }
-async fn prepare(job: &Job) -> Result<Socket> {
+async fn prepare(native: &str) -> Result<Socket> {
     let mut ws = connect().await?;
     let (init, _) = rpc(
         &mut ws,
@@ -165,9 +165,9 @@ async fn prepare(job: &Job) -> Result<Socket> {
     ensure!(init.get("result").is_some(), "initialize rejected");
     ws.send(Message::text(r#"{"method":"initialized"}"#))
         .await?;
-    let (read, _) = rpc(&mut ws, 2, "thread/read", json!({"threadId":job.native})).await?;
+    let (read, _) = rpc(&mut ws, 2, "thread/read", json!({"threadId":native})).await?;
     let thread = &read["result"]["thread"];
-    ensure!(thread["id"] == job.native, "thread unavailable");
+    ensure!(thread["id"] == native, "thread unavailable");
     ensure!(
         matches!(thread["status"]["type"].as_str(), Some("idle" | "active")),
         "thread offline"
@@ -185,25 +185,23 @@ fn tool_output(job: &Job) -> Value {
     })
 }
 
-pub async fn deliver(job: &Job, mut stopping: tokio::sync::watch::Receiver<bool>) -> Outcome {
-    let limit = Duration::from_secs(10);
-    let prepared = tokio::select! {
-        biased;
-        _ = stopping.changed() => return Outcome::Retry,
-        result = timeout(limit,prepare(job)) => result,
-    };
-    let Ok(Ok(mut ws)) = prepared else {
-        return Outcome::Retry;
-    };
-    if *stopping.borrow() {
-        return Outcome::Retry;
+pub struct Ready(Socket);
+
+impl Ready {
+    pub async fn connect(native: &str) -> Result<Self> {
+        Ok(Self(
+            timeout(Duration::from_secs(10), prepare(native)).await??,
+        ))
     }
-    // After starting the write, drain the response even during shutdown.
-    match timeout(limit, rpc(&mut ws, 3, "turn/start", tool_output(job))).await {
-        Ok(Ok((v, progressed))) => {
-            Outcome::rpc(&v, progressed, v["result"]["turn"]["id"].is_string())
+
+    pub async fn deliver(mut self, job: &Job) -> Outcome {
+        let request = rpc(&mut self.0, 3, "turn/start", tool_output(job));
+        match timeout(Duration::from_secs(10), request).await {
+            Ok(Ok((v, progressed))) => {
+                Outcome::rpc(&v, progressed, v["result"]["turn"]["id"].is_string())
+            }
+            _ => Outcome::Unknown,
         }
-        _ => Outcome::Unknown,
     }
 }
 

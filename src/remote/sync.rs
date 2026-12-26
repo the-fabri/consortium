@@ -178,14 +178,38 @@ impl Binding {
     }
 }
 
-// Only an explicit sync can settle a reservation. A periodic daemon poll
-// must not cancel a join while its first request is still on the way.
+// A host can still receive a delayed leave after returning active:true.
+// Require explicit confirmation before releasing any local pause.
+fn confirm_resume(db: &mut Connection, link: &Link, through: i64) -> Result<()> {
+    let reply = link
+        .post(&json!({"op":"resume","through":through}))
+        .context("delivery remains paused; check the connection and host version")?;
+    ensure!(
+        reply["resumed_through"]
+            .as_i64()
+            .is_some_and(|n| n >= through),
+        "host did not confirm resumption; delivery remains paused"
+    );
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(link.current(&tx)?, "connection changed");
+    tx.execute(
+        "UPDATE links SET disconnecting=0 WHERE room=? AND departure_seq=? AND disconnecting",
+        params![link.name, through],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+// Only an explicit sync can settle a reservation or cancel a departure.
 fn transfer(name: &str, resolve: bool, stopping: impl Fn() -> bool) -> Result<Value> {
     ensure!(!stopping(), "sync stopped");
     let mut db = store::open()?;
-    let link = Link::load(&db, name)?;
+    // Capture both the local pause IDs and the last issued sequence from
+    // one snapshot. A later departure must survive this sync on both sides.
+    let snapshot = db.transaction()?;
+    let link = Link::load(&snapshot, name)?;
     let bindings = {
-        let mut q = db.prepare(
+        let mut q = snapshot.prepare(
             "SELECT m.id,b.handle,b.joining,d.id FROM members m JOIN bindings b ON m.id=b.member
              LEFT JOIN departures d ON d.member=m.id
              WHERE m.active AND m.room=? AND (? OR (NOT b.joining AND d.id IS NULL)) ORDER BY m.id",
@@ -200,7 +224,21 @@ fn transfer(name: &str, resolve: bool, stopping: impl Fn() -> bool) -> Result<Va
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    if bindings.is_empty() && !stopping() {
+    let through: Option<i64> = if resolve {
+        snapshot
+            .query_row(
+                "SELECT departure_seq FROM links WHERE room=? AND (disconnecting OR ?)",
+                params![name, bindings.iter().any(|b| b.departure.is_some())],
+                |r| r.get(0),
+            )
+            .optional()?
+    } else {
+        None
+    };
+    snapshot.commit()?;
+    if let Some(seq) = through {
+        confirm_resume(&mut db, &link, seq)?;
+    } else if bindings.is_empty() && !stopping() {
         // An explicit sync should validate the grant even before the first join.
         link.post(&json!({"op":"sync","entries":[]}))?;
     }
@@ -269,33 +307,91 @@ fn transfer(name: &str, resolve: bool, stopping: impl Fn() -> bool) -> Result<Va
     Ok(json!({"synced":name,"imported":count}))
 }
 
+// Compare offers and report results only after restoring original host UUIDs.
+pub(super) fn restore_ids(db: &Connection, link: &Link, member: Option<i64>) -> Result<()> {
+    let legacy: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM inbound i JOIN members m ON i.member=m.id
+         WHERE m.active AND m.room=?1 AND (?2 IS NULL OR m.id=?2)
+           AND i.legacy_id IS NOT NULL AND NOT i.reported)",
+        params![link.name, member],
+        |r| r.get(0),
+    )?;
+    if legacy {
+        transfer(&link.name, false, || false)?;
+    }
+    Ok(())
+}
+
 // Freeze new claims and collect the last result in one local transaction.
 // No lock is held during the HTTP request. A prompt already in flight might
 // have been accepted, so a departure cannot attest that it was cancelled.
-pub(super) fn depart(db: &mut Connection, link: &Link, member: Option<i64>) -> Result<Value> {
-    let old:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM inbound i JOIN members m ON i.member=m.id
-        WHERE m.active AND m.room=?1 AND (?2 IS NULL OR m.id=?2) AND i.legacy_id IS NOT NULL AND NOT i.reported)",
-        params![link.name,member],|r|r.get(0))?;
-    if old {
-        transfer(&link.name, false, || false)?;
-    }
+pub(super) fn prepare_departure(
+    db: &mut Connection,
+    link: &Link,
+    member: Option<i64>,
+    request: &mut Value,
+) -> Result<()> {
+    restore_ids(db, link, member)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure!(link.current(&tx)?, "connection changed");
-    tx.execute(
+    let seq: i64 = tx
+        .query_row(
+            "UPDATE links SET departure_seq=departure_seq+1,disconnecting=?2
+             WHERE room=?1 AND (NOT disconnecting OR ?2) RETURNING departure_seq",
+            params![link.name, member.is_none()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .context("disconnect unconfirmed; retry disconnect or sync first")?;
+    let paused = tx.execute(
         "INSERT OR REPLACE INTO departures(member)
-        SELECT m.id FROM members m JOIN bindings b ON b.member=m.id
-        WHERE m.active AND m.room=?1 AND (?2 IS NULL OR m.id=?2)",
+         SELECT m.id FROM members m JOIN bindings b ON b.member=m.id
+         WHERE m.active AND m.room=?1 AND (?2 IS NULL OR m.id=?2)",
         params![link.name, member],
     )?;
-    let results=store::list(&tx,
+    ensure!(
+        member.is_none() || paused == 1,
+        "membership changed before leave"
+    );
+    // Invalidate preflight attempts before taking the receipt snapshot. A
+    // successful resume can then reclaim them without reviving old workers.
+    tx.execute(
+        "UPDATE messages SET state='pending',preparation=NULL,due=0
+         WHERE preparation IS NOT NULL AND recipient IN (
+             SELECT member FROM departures d JOIN members m ON d.member=m.id
+             WHERE m.room=?1 AND (?2 IS NULL OR m.id=?2)
+         )",
+        params![link.name, member],
+    )?;
+    let results = store::list(
+        &tx,
         "SELECT json_object('handle',b.handle,'id',msg.uuid,'state',
             CASE msg.state WHEN 'pending' THEN 'cancelled' WHEN 'sending' THEN 'unknown' ELSE msg.state END)
          FROM members m JOIN bindings b ON m.id=b.member JOIN inbound i ON i.member=m.id
          JOIN messages msg ON msg.id=i.local_id
          WHERE m.active AND m.room=?1 AND (?2 IS NULL OR m.id=?2) AND NOT i.reported",
-        params![link.name,member])?;
+        params![link.name, member],
+    )?;
     tx.commit()?;
-    Ok(results)
+    request["departure"] = json!(seq);
+    request["receipts"] = results;
+    Ok(())
+}
+
+// The host serializes recovery with leave/disconnect in the grant transaction.
+// A single high-water mark covers retries and never regresses on late replies.
+pub(super) fn resume(db: &Connection, grant: &Grant, req: &Value) -> Result<Value> {
+    let through = req["through"]
+        .as_i64()
+        .filter(|n| *n >= 0)
+        .context("invalid departure sequence")?;
+    let confirmed: i64 = db.query_row(
+        "UPDATE grants SET resumed_through=max(resumed_through,?1)
+         WHERE id=?2 RETURNING resumed_through",
+        [through, grant.id],
+        |r| r.get(0),
+    )?;
+    Ok(json!({"resumed_through":confirmed}))
 }
 
 // The host commits these receipts and the membership change together.
@@ -305,6 +401,21 @@ pub(super) fn record_departure(
     handle: Option<&str>,
     req: &Value,
 ) -> Result<()> {
+    let seq = match req.get("departure") {
+        None => 0, // Old v2 clients did not number their departures.
+        Some(n) => n
+            .as_i64()
+            .filter(|n| *n > 0)
+            .context("invalid departure sequence")?,
+    };
+    ensure!(
+        db.query_row(
+            "SELECT resumed_through < ? FROM grants WHERE id=?",
+            [seq, grant.id],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "departure cancelled by sync"
+    );
     let Some(receipts) = req.get("receipts") else {
         return Ok(());
     };

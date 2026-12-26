@@ -198,6 +198,7 @@ impl Grant {
         }
         ensure!(self.kind == "machine", "expected a machine grant");
         match op {
+            "resume" => sync::resume(db, self, req),
             "disconnect" => {
                 sync::record_departure(db, self, None, req)?;
                 retire(db, &self.room, Some(self.id))?;

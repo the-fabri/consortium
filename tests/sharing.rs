@@ -313,6 +313,102 @@ fn revocation_distinguishes_an_unconfirmed_offer_from_the_rest_of_the_queue() {
     assert_eq!(h.state(&second), "cancelled");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_delivery_survives_late_departures_and_retries() {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use tokio::{net::TcpListener, sync::mpsc};
+
+    // Capture the actual requests. A proxy can time out and forward them in
+    // either order long after a separate process has resumed delivery.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}/v2/link", listener.local_addr().unwrap());
+    let (sent, mut delayed) = mpsc::unbounded_channel();
+    let handler = move |Json(req): Json<Value>| async move {
+        sent.send(req).unwrap();
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let stub = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/v2/link", post(handler)))
+            .await
+            .unwrap();
+    });
+    for args in [&["leave"][..], &["disconnect", "remote"]] {
+        let (h, c, server) = pair();
+        let sid = "agy:one";
+        let db = c.db();
+        let key: String = db
+            .query_row("SELECT credential FROM links", [], |r| r.get(0))
+            .unwrap();
+        let endpoint = format!("{}/v2/link", server.1);
+        let dm = h.ok(sid, &["send", "bob", "check this"]);
+        c.ok(sid, &["sync", "remote"]);
+        db.execute("UPDATE links SET endpoint=?", [&proxy]).unwrap();
+        c.reject(sid, args);
+        c.reject(sid, args);
+        let first = delayed.try_recv().unwrap();
+        let retry = delayed.try_recv().unwrap();
+        assert_eq!(first["receipts"][0]["state"], "cancelled");
+        assert_ne!(first["departure"], retry["departure"]);
+        c.reject(sid, &["sync", "remote"]);
+        assert_eq!(delayed.try_recv().unwrap()["op"], "resume");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&c.hook(sid).stdout).unwrap(),
+            json!({})
+        );
+        db.execute("UPDATE links SET endpoint=?", [&endpoint])
+            .unwrap();
+        c.ok(sid, &["sync", "remote"]);
+        assert!(c.hook(sid).status.success());
+        assert_eq!(c.state(&dm), "unknown");
+        let mut legacy = first.clone();
+        legacy.as_object_mut().unwrap().remove("departure");
+        for req in [retry, first, legacy] {
+            let mut response = ureq::post(&endpoint)
+                .config()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .header("Authorization", format!("Bearer {key}"))
+                .send_json(req)
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 400);
+            assert_eq!(
+                response.body_mut().read_json::<Value>().unwrap()["error"],
+                "departure cancelled by sync"
+            );
+        }
+        assert_eq!(c.ok(sid, &["whoami"])["alias"], "bob");
+        c.ok(sid, &["sync", "remote"]);
+        assert_eq!(h.state(&dm), "unknown");
+        c.ok(sid, args);
+        assert_eq!(h.ok(sid, &["members"]).as_array().unwrap().len(), 1);
+    }
+    stub.abort();
+}
+
+#[test]
+fn unresolved_disconnect_prevents_the_first_join_until_sync() {
+    let (_h, c, server) = pair();
+    let sid = "agy:one";
+    c.ok(sid, &["leave"]);
+    let db = c.db();
+    db.execute(
+        "UPDATE links SET endpoint=?",
+        [format!("{}/offline", server.1)],
+    )
+    .unwrap();
+    c.reject(sid, &["disconnect", "remote"]);
+    db.execute(
+        "UPDATE links SET endpoint=?",
+        [format!("{}/v2/link", server.1)],
+    )
+    .unwrap();
+    let join = ["join", "remote", "--as", "new"];
+    c.reject(sid, &join);
+    c.ok(sid, &["sync", "remote"]);
+    c.ok(sid, &join);
+}
+
 #[test]
 fn a_refused_first_connection_does_not_reserve_the_session() {
     let (_host, c, server) = pair();

@@ -9,6 +9,27 @@ use std::{
 };
 use tokio::time::{interval, sleep};
 
+async fn deliver(
+    preparation: store::Preparation,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let ready = tokio::select! {
+        biased;
+        _ = stopping.changed() => None,
+        result = codex::Ready::connect(preparation.native()) => result.ok(),
+    };
+    let db = store::open()?;
+    let Some(ready) = ready.filter(|_| !*stopping.borrow()) else {
+        return preparation.defer(&db);
+    };
+    if let Some(job) = preparation.start(&db)? {
+        // After starting the write, drain the response even during shutdown.
+        let outcome = ready.deliver(&job).await;
+        store::finish(&db, job.row_id, outcome)?;
+    }
+    Ok(())
+}
+
 pub async fn manage(action: Service) -> Result<Value> {
     let dir = home()?;
     let running = platform::running(&dir)
@@ -88,14 +109,12 @@ pub async fn manage(action: Service) -> Result<Value> {
                         syncing.remove(&done?);
                     }
                     _ = timer.tick(), if jobs.len() < 8 => {
-                        if let Some(job) = store::claim(&mut db, "codex", None)? {
-                            let stopping = stopping.clone();
-                            jobs.spawn(async move { (job.row_id, codex::deliver(&job,stopping).await) });
+                        if let Some(preparation) = store::prepare(&mut db, "codex", None)? {
+                            jobs.spawn(deliver(preparation, stopping.clone()));
                         }
                     }
                     Some(done) = jobs.join_next() => {
-                        let (id, status) = done?;
-                        store::finish(&db, id, status)?;
+                        done??;
                     }
                 }
             };
@@ -103,8 +122,7 @@ pub async fn manage(action: Service) -> Result<Value> {
             // Both readiness and the daemon lock outlive all writes. Blocking
             // HTTP calls cannot be cancelled by dropping their JoinSet.
             while let Some(done) = jobs.join_next().await {
-                let (id, status) = done?;
-                store::finish(&db, id, status)?;
+                done??;
             }
             while let Some(done) = transfers.join_next().await {
                 done?;

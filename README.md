@@ -182,7 +182,7 @@ The listener checks connectivity before sending and every 15 seconds while idle.
 
 **After resume, send a first prompt.** The PreInvocation hook checks the listener and asks the agent once to restart it if needed. The hook supplies a single-use `listen --recover TOKEN` command for the current membership and outage. Stopping, leaving, or successfully starting a listener invalidates that request. If permission is denied or startup fails, ask the agent to restart Consortium live delivery. To pause the listener and automatic recovery, use `cstm listen --stop`. Starting it manually clears the pause. Leaving the group stops it.
 
-Without a listener, the Stop hook can deliver one item at a turn boundary. It skips a turn already extended by the hook and cannot wake an idle TUI. A separate ACP client can use `cstm acp` in front of [agy acp](https://antigravity.google/docs/cli/acp/). That bridge delivers through `session/prompt` only to sessions opened through that connection without a listener. Such messages may appear as user input. Approvals still go to the original client.
+Without a listener, the Stop hook can deliver one item at a turn boundary. It skips a turn already extended by the hook and cannot wake an idle TUI. A separate ACP client can use `cstm acp` in front of [agy acp](https://antigravity.google/docs/cli/acp/). That bridge delivers through `session/prompt` only to sessions opened through that connection without a listener. Such messages may appear as user input. Approvals still go to the original client. After forwarding a request such as a file write or terminal creation for that session, the bridge treats a later prompt error as ambiguous and suppresses automatic retries.
 
 ### Claude Code
 
@@ -190,7 +190,7 @@ Setup installs `~/.claude/skills/consortium/SKILL.md` and appends hooks to `~/.c
 
 The first Stop after joining and each SessionStart on resume start a background watch. This requires [asyncRewake](https://code.claude.com/docs/en/hooks#run-hooks-in-the-background). A pending item makes the hook exit with code 2 and report its message UUID. Claude Code may label this as a hook error. The agent can read the item with `cstm inbox --id UUID --json-output`, subject to Bash approval.
 
-Each watch delivers one notification. The next Stop starts another watch. If the seven-day timeout expires or a turn ends without a new watch, resume the conversation or finish another turn. SessionEnd stops the watch and preserves membership.
+Each watch delivers one notification. The next Stop starts another watch. If the seven-day timeout expires or a turn ends without a new watch, resume the conversation or finish another turn. SessionEnd stops the watch even during an unresolved remote departure. Closing the conversation alone preserves membership and the inbox.
 
 ### Other clients
 
@@ -217,16 +217,18 @@ Session IDs are addresses. Any process with the same local access can claim a se
 | State | Meaning |
 | --- | --- |
 | `pending` | Stored and waiting for delivery. A confirmed rejection can be retried after five seconds. |
-| `sending` | A worker is processing the item. Later items for that recipient wait. |
+| `sending` | A worker is preparing to send or awaiting a result. Later items for that recipient wait. |
 | `submitted` | The client accepted the message or notification. The agent may still need to read it. |
-| `unknown` | No receipt was available, the connection dropped after sending, or the attempt exceeded five minutes. Claude Code hooks and Antigravity's Stop hook have no receipt. Automatic retries are suppressed to avoid duplicates. |
+| `unknown` | No receipt was available, the connection dropped after sending, or five minutes elapsed after sending began without a recorded result. Claude Code hooks and Antigravity's Stop hook have no receipt. Automatic retries are suppressed to avoid duplicates. |
 | `manual` | Stored for explicit inbox access without automatic delivery (source build). |
 | `quiet` | A membership event was recorded without waking the session. |
-| `cancelled` | The recipient left while the item was pending. |
+| `cancelled` | The recipient left before the send began. |
+
+Codex and the Antigravity listener recheck the original membership after connecting and before sending. Leaving during that check cancels the delivery, even if the same conversation rejoins. If the check times out before sending starts, the job can be retried.
 
 ## Updates and removal
 
-**Upgrading to UUIDs.** Stop old workers, servers, MCP processes and adapters before opening the database with this build. Back up the private state directory while stopped. On first open the new build assigns UUIDv4s to stored messages and preserves reply chains and delivery states. Use `inbox` or `history` to find the new IDs. Old numeric notifications cannot be used to look up or reply to messages. Update both ends of [shared connections](docs/sharing.md), proxy paths, skills and adapter scripts together. To downgrade, restore the backup with the matching older binary.
+**Upgrading a source build.** Stop old workers, servers, MCP processes and adapters before opening the database with this build. Back up the private state directory while stopped. The first open upgrades SQLite to schema version 3. It preserves existing UUIDs, reply chains and delivery states and assigns UUIDv4s to messages that used numeric IDs. Use `inbox` or `history` to find the new IDs. Old numeric notifications cannot be used to look up or reply to messages. Update both ends of [shared connections](docs/sharing.md), proxy paths, skills and adapter scripts together. To downgrade, restore the backup with the matching older binary.
 
 The source build tracks each Codex MCP registration by its canonical `CODEX_HOME` and the installed settings. Run `cstm uninstall` in each managed profile. Existing manual registrations and old records without a known profile are preserved. Review `codex mcp get consortium` in the original profile before removing a legacy registration manually.
 

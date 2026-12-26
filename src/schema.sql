@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS messages(
     recipient INTEGER NOT NULL REFERENCES members ON DELETE CASCADE,
     author TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
     reply_to TEXT, state TEXT NOT NULL, due INTEGER NOT NULL DEFAULT 0,
+    -- A worker can still abandon this attempt without ever writing to the harness.
+    preparation TEXT,
     offered INTEGER NOT NULL DEFAULT 0,
     created INTEGER NOT NULL DEFAULT(unixepoch())
 );
@@ -59,6 +61,8 @@ CREATE TABLE IF NOT EXISTS grants(
     room TEXT NOT NULL REFERENCES rooms ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK(kind IN ('invite','machine','manual')),
     digest BLOB NOT NULL UNIQUE,
+    -- Sequence zero denotes a departure from a client predating numbered attempts.
+    resumed_through INTEGER NOT NULL DEFAULT -1,
     created INTEGER NOT NULL DEFAULT(unixepoch())
 );
 CREATE INDEX IF NOT EXISTS room_grants ON grants(room);
@@ -76,7 +80,9 @@ CREATE TABLE IF NOT EXISTS cancelled_joins(
 CREATE TABLE IF NOT EXISTS links(
     room TEXT PRIMARY KEY REFERENCES rooms ON DELETE CASCADE,
     endpoint TEXT NOT NULL,
-    credential TEXT NOT NULL UNIQUE
+    credential TEXT NOT NULL UNIQUE,
+    departure_seq INTEGER NOT NULL DEFAULT 0,
+    disconnecting INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS bindings(
     member INTEGER PRIMARY KEY REFERENCES members ON DELETE CASCADE,

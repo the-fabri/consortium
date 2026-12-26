@@ -42,26 +42,40 @@ pub async fn hook() -> Result<Option<String>> {
     let sid = format!("claude:{id}");
     drop(payload);
     let mut db = store::open()?;
-    let Some(member) = store::membership(&db, &sid)? else {
-        return Ok(None);
-    };
     if ending {
-        db.execute("DELETE FROM claude_watch WHERE member=?", [member])?;
+        // End the existing watch even while a departure has paused delivery.
+        db.execute(
+            "DELETE FROM claude_watch WHERE member IN (
+                 SELECT id FROM members WHERE session=? AND active
+             )",
+            [&sid],
+        )?;
         return Ok(None);
     }
     // A new hook supersedes the previous one, including after resume or compaction.
-    let token: String = db.query_row(
-        "INSERT INTO claude_watch(member,token) VALUES(?,hex(randomblob(16)))
-         ON CONFLICT(member) DO UPDATE SET token=excluded.token RETURNING token",
-        [member],
-        |row| row.get(0),
-    )?;
+    let Some((member, token)) = db
+        .query_row(
+            "INSERT INTO claude_watch(member,token)
+             SELECT id,hex(randomblob(16)) FROM participants WHERE session=?
+             ON CONFLICT(member) DO UPDATE SET token=excluded.token RETURNING member,token",
+            [&sid],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
     loop {
-        let ready: Option<bool> = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE recipient=?1 AND state='pending' AND due<=unixepoch())
+        let ready: Option<bool> = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages msg JOIN participants p ON msg.recipient=p.id
+                           WHERE p.id=?1 AND msg.state='pending' AND msg.due<=unixepoch())
              FROM claude_watch w JOIN members m ON w.member=m.id
              WHERE w.member=?1 AND w.token=?2 AND m.active",
-            params![member,token], |row| row.get(0)).optional()?;
+                params![member, token],
+                |row| row.get(0),
+            )
+            .optional()?;
         match ready {
             None => return Ok(None),
             Some(false) => (),

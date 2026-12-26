@@ -138,9 +138,11 @@ fn event(db: &Connection, m: &Member, kind: Event, body: &str) -> Result<()> {
 pub(crate) fn deactivate(db: &Connection, member: i64) -> Result<()> {
     db.execute("UPDATE members SET active=0 WHERE id=?", [member])?;
     db.execute("DELETE FROM departures WHERE member=?", [member])?;
+    db.execute("DELETE FROM claude_watch WHERE member=?", [member])?;
     db.execute(
-        "UPDATE messages SET state=CASE WHEN offered THEN 'unknown' ELSE 'cancelled' END
-         WHERE recipient=? AND state='pending'",
+        "UPDATE messages SET state=CASE WHEN offered THEN 'unknown' ELSE 'cancelled' END,
+                preparation=NULL
+         WHERE recipient=? AND (state='pending' OR preparation IS NOT NULL)",
         [member],
     )?;
     Ok(())
@@ -348,8 +350,8 @@ pub fn claim_recovery(db: &Connection, member: i64, token: &str) -> Result<()> {
         db.execute(
             "UPDATE agy_recovery_request SET claimed=1
          WHERE member=?1 AND token=?2 AND claimed=0 AND EXISTS(
-            SELECT 1 FROM agy_recovery r JOIN members m ON m.id=r.member
-            WHERE r.member=?1 AND m.active AND r.paused=0)",
+            SELECT 1 FROM agy_recovery r JOIN participants m ON m.id=r.member
+            WHERE r.member=?1 AND r.paused=0)",
             params![member, token],
         )? == 1,
         "recovery request expired or already used"
@@ -400,7 +402,7 @@ pub fn listener_started(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure!(
         tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM members WHERE id=? AND active)",
+            "SELECT EXISTS(SELECT 1 FROM participants WHERE id=?)",
             [member],
             |r| r.get::<_, bool>(0)
         )?,
@@ -422,8 +424,57 @@ pub fn listener_started(
     Ok(())
 }
 
-// Pin a session worker to the membership that started it, including across
-// a rapid leave and rejoin of the same harness conversation.
+// A worker doing network preflight cannot use the body until start wins
+// against leave, pause, expiry or a newer attempt for the same queue row.
+pub struct Preparation {
+    job: Job,
+    token: Uuid,
+}
+
+impl Preparation {
+    pub fn native(&self) -> &str {
+        &self.job.native
+    }
+
+    pub fn defer(self, db: &Connection) -> Result<()> {
+        db.execute(
+            "UPDATE messages SET state='pending',preparation=NULL,due=unixepoch()+5
+             WHERE id=? AND preparation=?",
+            params![self.job.row_id, self.token.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn start(self, db: &Connection) -> Result<Option<Job>> {
+        let started = db.execute(
+            "UPDATE messages SET preparation=NULL,due=unixepoch()+300
+             WHERE id=? AND preparation=? AND state='sending' AND due>unixepoch()
+             AND EXISTS(SELECT 1 FROM participants m
+                        LEFT JOIN agy_recovery r ON r.member=m.id
+                        WHERE m.id=messages.recipient AND coalesce(r.paused,0)=0)",
+            params![self.job.row_id, self.token.to_string()],
+        )?;
+        if started == 0 {
+            self.defer(db)?;
+            return Ok(None);
+        }
+        Ok(Some(self.job))
+    }
+}
+
+pub fn prepare(
+    db: &mut Connection,
+    harness: &str,
+    member: Option<i64>,
+) -> Result<Option<Preparation>> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let token = Uuid::new_v4();
+    let job = take(&tx, harness, member, Some(token))?;
+    tx.commit()?;
+    Ok(job.map(|job| Preparation { job, token }))
+}
+
+// Workers with no asynchronous preflight start the attempt at claim time.
 pub fn claim(db: &mut Connection, harness: &str, member: Option<i64>) -> Result<Option<Job>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let result = claim_in(&tx, harness, member)?;
@@ -436,8 +487,18 @@ pub fn claim_in(
     harness: &str,
     member: Option<i64>,
 ) -> Result<Option<Job>> {
+    take(tx, harness, member, None)
+}
+
+fn take(
+    tx: &rusqlite::Transaction<'_>,
+    harness: &str,
+    member: Option<i64>,
+    preparation: Option<Uuid>,
+) -> Result<Option<Job>> {
     tx.execute(
-        "UPDATE messages SET state='unknown' WHERE state='sending' AND due<=unixepoch()",
+        "UPDATE messages SET state=CASE WHEN preparation IS NULL THEN 'unknown' ELSE 'pending' END,
+                preparation=NULL WHERE state='sending' AND due<=unixepoch()",
         [],
     )?;
     let row = tx.query_row(
@@ -452,8 +513,8 @@ pub fn claim_in(
     ).optional()?;
     let result = if let Some((row_id, sid, payload)) = row {
         tx.execute(
-            "UPDATE messages SET state='sending',due=unixepoch()+300 WHERE id=?",
-            [row_id],
+            "UPDATE messages SET state='sending',due=unixepoch()+300,preparation=? WHERE id=?",
+            params![preparation.map(|token| token.to_string()), row_id],
         )?;
         let native = sid.split_once(':').context("missing harness")?.1.to_owned();
         let mut data: Value = serde_json::from_str(&payload)?;
@@ -487,7 +548,13 @@ pub fn finish(db: &Connection, id: i64, result: Outcome) -> Result<()> {
         Outcome::Retry => "pending",
         Outcome::Unknown => "unknown",
     };
-    db.execute("UPDATE messages SET state=CASE WHEN ?1='pending' AND NOT EXISTS(SELECT 1 FROM members WHERE id=recipient AND active) THEN 'cancelled' ELSE ?1 END,due=unixepoch()+5 WHERE id=?2 AND state='sending'",params![state,id])?;
+    db.execute(
+        "UPDATE messages SET state=CASE WHEN ?1='pending' AND NOT EXISTS(
+            SELECT 1 FROM members WHERE id=recipient AND active
+        ) THEN 'cancelled' ELSE ?1 END,due=unixepoch()+5
+        WHERE id=?2 AND state='sending' AND preparation IS NULL",
+        params![state, id],
+    )?;
     Ok(())
 }
 
@@ -536,6 +603,42 @@ mod tests {
         pause_listener(&db, next)?;
         assert!(listener_started(&mut db, first, 0, None).is_err());
         assert!(listener_paused(&db, next)?);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_current_preparation_can_start_and_leave_preserves_its_result() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        initialize(&mut db)?;
+        db.execute("INSERT INTO rooms VALUES('work')", [])?;
+        insert_member(&db, "codex:a", "codex", "work", "a")?;
+        let recipient = insert_member(&db, "agy:b", "agy", "work", "b")?;
+        execute(
+            &mut db,
+            Some("codex:a"),
+            Command::Send {
+                alias: "b".into(),
+                body: "check this".into(),
+            },
+        )?;
+        let next = |db: &mut Connection| prepare(db, "agy", Some(recipient));
+        let paused = next(&mut db)?.unwrap();
+        pause_listener(&db, recipient)?;
+        assert!(paused.start(&db)?.is_none());
+        listener_started(&mut db, recipient, 1, None)?;
+        db.execute("UPDATE messages SET due=0", [])?;
+        let stale = next(&mut db)?.unwrap();
+        db.execute("UPDATE messages SET due=0", [])?;
+        let current = next(&mut db)?.unwrap();
+        assert!(stale.start(&db)?.is_none());
+        let job = current.start(&db)?.unwrap();
+        execute(&mut db, Some("agy:b"), Command::Leave)?;
+        finish(&db, job.row_id, Outcome::Submitted)?;
+        let state: String =
+            db.query_row("SELECT state FROM messages WHERE id=?", [job.row_id], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(state, "submitted");
         Ok(())
     }
 
