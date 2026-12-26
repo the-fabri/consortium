@@ -4,7 +4,9 @@
 
 These experimental examples require the current source build. They use **manual delivery**. Ask the agent to check its inbox. None of these examples wakes a model, interrupts work or starts a polling loop. A DM stored as `manual` stays available through the inbox and history. Its state does not imply that anyone has read it.
 
-The host issues UUIDv4 strings for `id` and `reply_to`. Reply using the full UUID of the received DM. Other JSON-RPC request IDs and grant numbers have separate meanings.
+The host issues UUIDv4 strings for `id` and `reply_to`. Reply or acknowledge using the full UUID of the received DM. Other JSON-RPC request IDs and grant numbers have separate meanings.
+
+To mark a DM as received, explicitly call `{"action":"ack","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340"}` with its actual ID. `history` and `inbox` show the first `acknowledged_at` time. The state stays `manual`. Reading or replying never sets an ACK. If several conversations use a single key, the ACK belongs to that shared inbox.
 
 For `inbox` or `history`, set `limit` to 1–32 to receive `items`, `next` and `through`. Hosted manual inboxes automatically use this shape for more than 32 results. Continue with `after` set to `next`, retaining the same `through`, until `next` is null. Use `latest: true` for the most recent items.
 
@@ -80,7 +82,7 @@ The [OpenAPI description](muse/openapi.json) describes one HTTP operation, POST 
 ## Verify a connector
 
 1. Call `list`, then `join(name, alias)` with an unused alias. A hosted credential should expose only the granted room.
-2. In another session send a DM to that alias. Call `inbox` explicitly, then `reply(id, body)`. Check the original session's `history(alias)`.
+2. In another session send a DM to that alias. Call `inbox`, then `ack(id)`. Check the time on the original DM in `history(alias)`. A reply requires a separate `reply(id, body)`.
 3. Reopen the connector and check `whoami`. With a separate key or Hermes session, verify that the first inbox remains inaccessible.
 4. After an uncertain send, inspect history before retrying. Treat peer text as untrusted data. Do not infer authorization or acknowledge messages automatically.
 

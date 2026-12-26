@@ -1,5 +1,6 @@
 //! A grant is scoped to one hosted consortium. A link registers one such
 //! consortium in the local OS account. Neither is a session membership.
+mod ack;
 mod client;
 mod host;
 mod server;

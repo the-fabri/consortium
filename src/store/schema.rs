@@ -4,7 +4,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use std::time::Duration;
 use uuid::Uuid;
 
-const CURRENT: i64 = 3;
+const CURRENT: i64 = 4;
 
 pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
     db.busy_timeout(Duration::from_secs(3))?;
@@ -23,7 +23,7 @@ pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
     let previous = version(&tx)?;
     if previous != CURRENT {
         // Sharing tables can also exist in the unversioned preview.
-        if tx.table_exists(None, "grants")? {
+        if previous < 3 && tx.table_exists(None, "grants")? {
             tx.execute_batch(
                 "ALTER TABLE grants ADD COLUMN resumed_through INTEGER NOT NULL DEFAULT -1;
                  ALTER TABLE links ADD COLUMN departure_seq INTEGER NOT NULL DEFAULT 0;
@@ -33,8 +33,13 @@ pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
         if previous == 0 {
             migrate(&tx)?;
         } else {
-            // Existing sending rows may already have reached their harness.
-            tx.execute_batch("ALTER TABLE messages ADD COLUMN preparation TEXT;")?;
+            if previous == 2 {
+                // Existing sending rows may already have reached their harness.
+                tx.execute_batch("ALTER TABLE messages ADD COLUMN preparation TEXT;")?;
+            }
+            // Schema 4 adds an empty ACK table and a read view. No previous
+            // delivery state is evidence of a participant's acknowledgement.
+            tx.execute_batch(include_str!("../schema.sql"))?;
         }
         tx.pragma_update(None, "user_version", CURRENT)?;
     }
@@ -45,7 +50,7 @@ pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
 fn version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        matches!(version, 0 | 2 | CURRENT),
+        matches!(version, 0 | 2 | 3 | CURRENT),
         "unsupported database version {version}"
     );
     Ok(version)
@@ -134,11 +139,46 @@ mod tests {
     }
 
     #[test]
+    fn v3_upgrade_keeps_preparations_and_does_not_infer_ack_from_submission() -> Result<()> {
+        let mut db = original_database()?;
+        initialize(&mut db)?;
+        let job = crate::store::prepare(&mut db, "codex", None)?.unwrap();
+        db.execute_batch(
+            "DROP VIEW correspondence;
+             DROP TABLE acknowledgements;
+             PRAGMA user_version=3;",
+        )?;
+        initialize(&mut db)?;
+        let rows = execute(
+            &mut db,
+            Some("agy:b"),
+            Command::History {
+                alias: "a".into(),
+                page: Page::default(),
+            },
+        )?;
+        assert_eq!(rows[0]["state"], "submitted");
+        assert_eq!(
+            rows[0].get("acknowledged_at"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(rows[1]["reply_to"], rows[0]["id"]);
+        assert_eq!(rows[1]["state"], "sending");
+        assert_eq!(
+            job.start(&db)?.unwrap().id,
+            crate::message::id(&rows[1]["id"])?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn v2_upgrade_preserves_pauses_and_does_not_replay_in_flight_messages() -> Result<()> {
         let mut db = original_database()?;
         initialize(&mut db)?;
         db.execute_batch(
-            "ALTER TABLE messages DROP COLUMN preparation;
+            "DROP VIEW correspondence;
+             DROP TABLE acknowledgements;
+             ALTER TABLE messages DROP COLUMN preparation;
              ALTER TABLE grants DROP COLUMN resumed_through;
              ALTER TABLE links DROP COLUMN departure_seq;
              ALTER TABLE links DROP COLUMN disconnecting;

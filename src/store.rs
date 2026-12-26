@@ -58,7 +58,7 @@ fn messages(
     if !page.requested() && !remote {
         return list(
             db,
-            &format!("SELECT payload FROM entries WHERE {scope} ORDER BY id"),
+            &format!("SELECT payload FROM correspondence WHERE {scope} ORDER BY id"),
             params![me, peer],
         );
     }
@@ -89,7 +89,7 @@ fn messages(
     let mut items = rows(
         db,
         &format!(
-            "SELECT payload FROM entries WHERE {scope}
+            "SELECT payload FROM correspondence WHERE {scope}
         AND id>?3 AND id<=?4 ORDER BY id {order} LIMIT ?5"
         ),
         params![me, peer, after, end, limit + 1],
@@ -173,6 +173,38 @@ fn send(
     )?;
     Ok(json!({"id":id,"to":to.alias,"state":state}))
 }
+
+// A preflight has not handed data to the harness. Clearing its token makes
+// both start and defer harmless. A started attempt owns its eventual result.
+// Only the connecting machine knows the status of an outstanding offer.
+pub(crate) fn skip_unsent(db: &Connection, member: i64, id: Uuid) -> Result<()> {
+    db.execute(
+        "UPDATE messages SET state='skipped',preparation=NULL
+         WHERE recipient=? AND uuid=? AND kind='dm' AND NOT offered
+           AND (state='pending' OR preparation IS NOT NULL)",
+        params![member, id.to_string()],
+    )?;
+    Ok(())
+}
+
+fn acknowledge(db: &Connection, member: i64, id: Uuid) -> Result<Value> {
+    let at: i64 = db
+        .query_row(
+            "INSERT INTO acknowledgements(recipient,uuid,acknowledged_at)
+             SELECT recipient,uuid,unixepoch() FROM messages
+             WHERE recipient=? AND uuid=? AND kind='dm'
+             ON CONFLICT(recipient,uuid) DO UPDATE SET
+                acknowledged_at=coalesce(acknowledged_at,excluded.acknowledged_at)
+             RETURNING acknowledged_at",
+            params![member, id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .context("no such received DM for this membership")?;
+    skip_unsent(db, member, id)?;
+    Ok(json!({"id":id,"acknowledged_at":at}))
+}
+
 pub fn insert_member(
     db: &Connection,
     sid: &str,
@@ -280,15 +312,19 @@ pub(crate) fn execute_in(
                         )?;
                         send(db, &me, peer, body, Some(id))?
                     }
-                    Inbox { id:Some(id),page } => {
-                        ensure!(!page.requested(),"inbox id cannot be combined with pagination");
-                        list(db,"SELECT payload FROM entries WHERE recipient=?1 AND uuid=?2",
-                            params![me.id,id.to_string()])?
+                    Ack { id } => acknowledge(db, me.id, id)?,
+                    Inbox { id: Some(id), page } => {
+                        ensure!(!page.requested(), "inbox id cannot be combined with pagination");
+                        list(
+                            db,
+                            "SELECT payload FROM correspondence WHERE recipient=?1 AND uuid=?2",
+                            params![me.id, id.to_string()],
+                        )?
                     }
-                    Inbox {id:None,page}=>messages(db,me.id,None,page,h.starts_with('@'))?,
-                    History { alias,page } => {
+                    Inbox { id: None, page } => messages(db, me.id, None, page, h.starts_with('@'))?,
+                    History { alias, page } => {
                         let peer = find(db, "room=? AND alias=?", [&me.group, &alias])?;
-                        messages(db,me.id,Some(peer.id),page,h.starts_with('@'))?
+                        messages(db, me.id, Some(peer.id), page, h.starts_with('@'))?
                     }
                     Events { action } => {
                         match action {
@@ -425,7 +461,7 @@ pub fn listener_started(
 }
 
 // A worker doing network preflight cannot use the body until start wins
-// against leave, pause, expiry or a newer attempt for the same queue row.
+// against ACK, leave, pause, expiry or a newer attempt for the same queue row.
 pub struct Preparation {
     job: Job,
     token: Uuid,
@@ -506,6 +542,9 @@ fn take(
       LEFT JOIN inbound i ON i.local_id=e.id
       WHERE i.legacy_id IS NULL AND m.harness=?1 AND (?2 IS NULL OR m.id=?2)
         AND e.state='pending' AND e.due<=unixepoch()
+        AND (e.kind<>'dm' OR NOT EXISTS(
+            SELECT 1 FROM acknowledgements a WHERE a.recipient=e.recipient AND a.uuid=e.uuid
+        ))
         AND NOT EXISTS(SELECT 1 FROM messages prev WHERE prev.recipient=e.recipient AND prev.id<e.id AND prev.state IN ('sending','pending'))
       ORDER BY e.id LIMIT 1",
       params![harness,member],
@@ -549,7 +588,12 @@ pub fn finish(db: &Connection, id: i64, result: Outcome) -> Result<()> {
         Outcome::Unknown => "unknown",
     };
     db.execute(
-        "UPDATE messages SET state=CASE WHEN ?1='pending' AND NOT EXISTS(
+        "UPDATE messages SET state=CASE
+        WHEN ?1='pending' AND EXISTS(
+            SELECT 1 FROM acknowledgements a WHERE a.recipient=messages.recipient AND a.uuid=messages.uuid
+              AND a.acknowledged_at IS NOT NULL
+        ) THEN 'rejected'
+        WHEN ?1='pending' AND NOT EXISTS(
             SELECT 1 FROM members WHERE id=recipient AND active
         ) THEN 'cancelled' ELSE ?1 END,due=unixepoch()+5
         WHERE id=?2 AND state='sending' AND preparation IS NULL",
@@ -639,6 +683,57 @@ mod tests {
                 r.get(0)
             })?;
         assert_eq!(state, "submitted");
+        Ok(())
+    }
+
+    #[test]
+    fn ack_cancels_preflight_but_not_a_started_attempt() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        initialize(&mut db)?;
+        db.execute("INSERT INTO rooms VALUES('work')", [])?;
+        insert_member(&db, "codex:a", "codex", "work", "a")?;
+        let member = insert_member(&db, "agy:b", "agy", "work", "b")?;
+        let prepare_dm = |db: &mut Connection| -> Result<Preparation> {
+            execute(
+                db,
+                Some("codex:a"),
+                Command::Send {
+                    alias: "b".into(),
+                    body: "check this".into(),
+                },
+            )?;
+            Ok(prepare(db, "agy", Some(member))?.unwrap())
+        };
+        let ack = |db: &mut Connection, id| execute(db, Some("agy:b"), Command::Ack { id });
+        let before = prepare_dm(&mut db)?;
+        ack(&mut db, before.job.id)?;
+        assert!(before.start(&db)?.is_none());
+        for outcome in [Outcome::Submitted, Outcome::Unknown, Outcome::Retry] {
+            let job = prepare_dm(&mut db)?.start(&db)?.unwrap();
+            let first = ack(&mut db, job.id)?;
+            finish(&db, job.row_id, outcome)?;
+            assert_eq!(ack(&mut db, job.id)?, first);
+        }
+        db.execute("UPDATE messages SET due=0", [])?;
+        assert!(claim(&mut db, "agy", Some(member))?.is_none());
+        let rows = execute(
+            &mut db,
+            Some("codex:a"),
+            Command::History {
+                alias: "b".into(),
+                page: Page::default(),
+            },
+        )?;
+        assert_eq!(rows.as_array().unwrap().len(), 4);
+        for (row, expected) in
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .zip(["skipped", "submitted", "unknown", "rejected"])
+        {
+            assert_eq!(row["state"], expected);
+            assert!(row["acknowledged_at"].is_i64());
+        }
         Ok(())
     }
 

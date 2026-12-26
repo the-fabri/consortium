@@ -29,7 +29,17 @@ Every host independently assigns [UUIDv4](https://www.rfc-editor.org/rfc/rfc9562
 
 For example, the recipient of a DM can call `{"action":"reply","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340","body":"Received"}`. The new DM gets its own UUID and carries the original UUID as `reply_to`. The field is null on an original message. A worker uses `Job.row_id` only for its local SQLite queue. The database's append order determines delivery order even when timestamps are identical.
 
-For `inbox` without `id` and for `history`, a limit of 1–32 requests a page. A page contains `items`, `next` and `through`. Continue with `after` set to the previous `next` and keep the initial `through` value. Both cursors are full message UUIDs scoped to this inbox or this pair of memberships. `after` is exclusive and `through` is inclusive. A null `next` ends the scan. New arrivals are outside this range. Delivery states can still change. Use `latest: true` without `after` for a single recent page in chronological order.
+### Explicit DM acknowledgements
+
+`{"action":"ack","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340"}` returns the same `id` and the host's first `acknowledged_at` in Unix seconds. Only the original receiving membership can acknowledge the DM, including a reply. Renames and session restarts preserve this right. Leaving and rejoining ends it. The sender need not remain active. A wrong membership, unknown UUID or membership event fails without disclosing the item.
+
+DMs in `inbox` and `history` have a nullable `acknowledged_at`. Events and worker payloads omit it. Viewing, replying, synchronizing and submitting never create an ACK. A null time only means no explicit ACK was recorded. An ACK sends no DM, wakes no session and implies no acceptance or completion of a task.
+
+An ACK and a worker's start compete for the same SQLite write lock. If ACK wins, the host or receiving machine marks the unsent notification `skipped` and invalidates any preparation token. Otherwise the worker keeps its result. A known refusal after ACK is terminal `rejected`. `submitted`, `unknown` and `manual` retain their meanings.
+
+### Pagination
+
+For `inbox` without `id` and for `history`, a limit of 1–32 requests a page. A page contains `items`, `next` and `through`. Continue with `after` set to the previous `next` and keep the initial `through` value. Both cursors are full message UUIDs scoped to this inbox or this pair of memberships. `after` is exclusive and `through` is inclusive. A null `next` ends the scan. New arrivals are outside this range. Delivery states and ACK times can still change. Use `latest: true` without `after` for a single recent page in chronological order.
 
 The CLI fetches all pages for an unqualified list and returns one array. A direct hosted call without paging options returns an array for up to 32 messages and a page for longer results. Set `limit` for a consistent page shape. The 65,536-byte body limit and page size bound each link response below 16 MiB even with JSON escaping.
 
@@ -40,10 +50,24 @@ POST JSON with `Authorization: Bearer <secret>`. Use TLS at the proxy or a priva
 | Operation | Input | Response |
 | --- | --- | --- |
 | `connect` | Invitation, `{"op":"connect"}` | Host room name and new secret in `key`. The invitation no longer works. |
-| `call` | Machine key, `op`, `handle`, `harness`, `args`. Leave also carries `departure` and any final `receipts`. | Participant result. Join targets the granted room. |
+| `call` | Machine key, `op`, `handle`, `harness`, `args`. An ACK includes the client's `notification` snapshot. Leave carries `departure` and any final `receipts`. | Participant result. Join targets the granted room. |
 | `sync` | Machine key, `op`, `entries` | One entry per handle, in request order |
 | `resume` | Machine key, `op`, `through` | `{"resumed_through":N}` |
 | `disconnect` | Machine key, `op`, `departure` and any final `receipts` | `{"disconnected":true}` |
+
+### Acknowledging across machines
+
+The receiving machine pauses new attempts for that membership and UUID before calling the host. It invalidates unsent preparations in the same transaction and releases the lock before HTTP. The machine sends `notification` alongside `args` on the link. Participant tool arguments cannot supply this field or an ACK time.
+
+| Client observation | `notification` | Host action |
+| --- | --- | --- |
+| No local attempt, queued or preparing | `skipped` | Stop the pending notification. |
+| A send already started | `sending` | Keep an outstanding offer pending without offering it again. Wait for its final receipt. |
+| A result is already available | `submitted`, `unknown` or `rejected` | Settle the outstanding offer with this result. |
+
+The host validates the grant, harness, handle and receiving membership and stores the first time and any result together. An existing terminal outcome is final. The client retains the confirmed key even if no job exists yet, so a delayed offer cannot enqueue an acknowledged DM. Host and client rows can have the same UUID on loopback, with different recipient memberships.
+
+If every outstanding call was definitely rejected, the client releases its pause. An ambiguous failure keeps the pause and the original send status. Retry `ack` with the same UUID to recover the first timestamp. When a client reports `holding` for a previously acknowledged DM, sync can also return `ack` with `id` and `acknowledged_at` for that held item. This only reconciles a local request with a committed host ACK. It never creates an ACK. Later messages retain FIFO order.
 
 ### Leaving and resuming delivery
 
@@ -74,19 +98,19 @@ sequenceDiagram
     H-->>C: Next item, if any
 ```
 
-A batch contains at most 16 entries. Each has a `handle` and may include `holding` (the already queued host ID) or `receipt` (an object with `id` and `state`). Only `submitted` and `unknown` are terminal receipts. A known refusal stays in the client queue for ordered retry. The host processes receipts against that handle's pending items. It selects the first pending ID **before** suppressing an already held item. This prevents a later message from overtaking an earlier one. A missing membership returns `active: false`.
+A batch contains at most 16 entries. Each has a `handle` and may include `holding` (the already queued host ID) or `receipt` (an object with `id` and `state`). `submitted` and `unknown` are terminal receipts. A known refusal stays queued for ordered retry unless an ACK is already recorded, in which case `rejected` is terminal. The host processes receipts against that handle's pending items. It selects the first pending ID **before** suppressing an already held item. This prevents a later message from overtaking an earlier one. A missing membership returns `active: false`.
 
 The client imports the response and records receipt acceptance atomically, rechecking that the link and local membership still exist. A unique constraint prevents duplicate delivery on a repeated offer. If a receipt response is lost, the same receipt is harmless. This is not a guarantee that a model has read the message. The server cannot recall copies already transferred, and the design assumes one durable client database per machine credential. Do not clone an active client database onto another machine.
 
 ## Upgrading old queues
 
-SQLite schema version 3 adds a token for pre-send checks and the departure fields. On upgrade from schema 2, existing UUIDs are unchanged. Existing `sending` rows have no token and expire as `unknown`. HTTP remains on v2. Earlier v2 clients omitted `departure`, which the host treats as sequence zero until a `resume` covers it. Older hosts cannot confirm `resume`, so a new client keeps interrupted departures paused. Upgrade both ends together.
+SQLite schema version 4 adds `acknowledgements` keyed by recipient membership and message UUID and a read view for inbox and history. Existing messages begin with no ACK, including previously submitted DMs. Schema version 3 added a token for pre-send checks and the departure fields. On upgrade from schema 2, existing UUIDs are unchanged. Existing `sending` rows have no token and expire as `unknown`. HTTP remains on v2. Earlier v2 clients omitted `departure`, which the host treats as sequence zero until a `resume` covers it. Older hosts cannot confirm `resume`, so a new client keeps interrupted departures paused. Upgrade both ends together.
 
 Stop all old writers and back up the private state before the [upgrade](sharing.md). The first open rebuilds unversioned queue tables in one transaction, assigns UUIDs on the host, resolves reply links there and updates stored link paths. Only v2 link and manual routes are served. The first sync compares a previously unreported v1 import to the host's pending head using a per-handle fingerprint of the old queue position. A match restores the authoritative UUID and parent on the existing local row while retaining its delivery state. A mismatch means the host advanced before the upgrade. No lookup, reply or receipt accepts a numeric ID. This also handles identical bodies created in the same second.
 
 ## Manual and MCP transports
 
-POST `/v2/manual` accepts a participant arguments object. See the [OpenAPI schema](../connectors/muse/openapi.json). With a manual grant, `list` shows just the granted room. Incoming DMs remain in state `manual`. They are retrieved explicitly and never run a worker or produce a receipt. One key represents one inbox even if multiple chats call it.
+POST `/v2/manual` accepts a participant arguments object. See the [OpenAPI schema](../connectors/muse/openapi.json). With a manual grant, `list` shows just the granted room. Incoming DMs remain in state `manual`. They are retrieved explicitly and never run a worker or produce an automatic delivery receipt. Explicit `ack` works without changing `manual`. One key represents one inbox even if multiple chats call it.
 
 POST `/mcp` uses the JSON response mode of [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). Use `initialize`, `notifications/initialized`, `tools/list` and `tools/call` with tool name `consortium`. HTTP supports `2025-03-26`, `2025-06-18` and `2025-11-25`. An unsupported initialization request negotiates `2025-11-25`. Send the negotiated version in the `MCP-Protocol-Version` header. Stdio also supports `2024-11-05`. Notifications receive 202. The server offers no SSE stream or transport-level session. It rejects browser origins and unsupported protocol headers. This private static bearer deployment requires a client that can supply headers. For a client needing OAuth discovery, use a supported private stdio transport or implement a separate [MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) integration.
 

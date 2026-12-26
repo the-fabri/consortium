@@ -1,7 +1,7 @@
 //! The host keeps the head of each inbox pending until a terminal receipt.
 //! A client imports each (membership, host ID) once. Losing either HTTP
 //! response can repeat an offer or receipt, never the local delivery.
-use super::{client::Link, host::Grant, valid_key};
+use super::{ack, client::Link, host::Grant, valid_key};
 use crate::{message, store};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -24,8 +24,16 @@ fn record(db: &Connection, member: i64, receipt: &Value, leaving: bool) -> Resul
     let id = message::id(&receipt["id"])?;
     let state = receipt["state"]
         .as_str()
-        .filter(|s| matches!(*s, "unknown" | "submitted") || (leaving && *s == "cancelled"))
+        .filter(|s| {
+            matches!(*s, "unknown" | "submitted" | "rejected") || (leaving && *s == "cancelled")
+        })
         .context("invalid receipt state")?;
+    if state == "rejected" {
+        ensure!(
+            ack::timestamp(db, member, id)?.is_some(),
+            "a refusal before ACK must be retried"
+        );
+    }
     db.execute(
         "UPDATE messages SET state=? WHERE recipient=? AND uuid=? AND state='pending'",
         params![state, member, id.to_string()],
@@ -55,19 +63,24 @@ pub(super) fn offer(db: &Connection, grant: &Grant, req: &Value) -> Result<Value
         record(db, member, &item["receipt"], false)?;
         // Don't download the same body on every poll while the harness
         // is offline. Test the ID after selecting the head to preserve FIFO.
+        let holding = message::optional(&item["holding"])?;
         let head: Option<(i64, String)> = db
             .query_row(
                 "SELECT id,payload FROM entries WHERE id=(
                 SELECT id FROM messages WHERE recipient=?1 AND state='pending' ORDER BY id LIMIT 1
-             ) AND uuid IS NOT ?2",
-                params![
-                    member,
-                    message::optional(&item["holding"])?.map(|id| id.to_string())
-                ],
+             ) AND uuid IS NOT ?2 AND NOT EXISTS(
+                 SELECT 1 FROM acknowledgements a WHERE a.recipient=?1 AND a.uuid=entries.uuid
+             )",
+                params![member, holding.map(|id| id.to_string())],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         let mut response = json!({"handle":handle,"active":true});
+        if let Some(id) = holding
+            && let Some(at) = ack::timestamp(db, member, id)?
+        {
+            response["ack"] = json!({"id":id,"acknowledged_at":at});
+        }
         if let Some((row, payload)) = head {
             db.execute(
                 "UPDATE messages SET offered=1 WHERE id=? AND NOT offered",
@@ -113,6 +126,12 @@ fn import(db: &Connection, member: i64, msg: &Value) -> Result<usize> {
         })
         .context("unknown message kind")?;
     let created = msg["created"].as_i64().context("missing creation date")?;
+    // A sync response can predate a confirmed ACK, even when this is the
+    // first offer. Never enqueue that stale copy. An unconfirmed ACK still
+    // permits import, but blocks claims until confirmed or rejected.
+    if ack::timestamp(db, member, id)?.is_some() {
+        return Ok(0);
+    }
     // Local rows are private worker jobs. The sender lives only on the host.
     let n = db.execute(
         "INSERT INTO messages(sender,recipient,author,target,kind,body,reply_to,state,created,uuid)
@@ -168,7 +187,7 @@ impl Binding {
         if let Some((id, state, legacy)) = outstanding {
             if let Some(row) = legacy {
                 entry["prior"] = json!(prior_offer(&self.handle, row));
-            } else if matches!(state.as_str(), "unknown" | "submitted") {
+            } else if matches!(state.as_str(), "unknown" | "submitted" | "rejected") {
                 entry["receipt"] = json!({"id":id,"state":state});
             } else {
                 entry["holding"] = json!(id);
@@ -289,6 +308,10 @@ fn transfer(name: &str, resolve: bool, stopping: impl Fn() -> bool) -> Result<Va
             }
             if request["prior"].is_string() {
                 reconcile(&tx, *member, item)?;
+            }
+            if let Some(reply) = item.get("ack") {
+                let id = message::id(&request["holding"])?;
+                ack::confirm(&tx, *member, id, reply)?;
             }
             if let Some(id) = request["receipt"]["id"].as_str() {
                 tx.execute(

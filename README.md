@@ -10,7 +10,7 @@ For example, ask a Codex session to implement a change and a Claude Code session
 
 **Source build only.** The experimental [sharing guide](docs/sharing.md) explains how to connect another machine to one consortium over SSH or HTTPS. The [connector guide](connectors/README.md) covers manual inboxes, Hermes Agent, Grok Bot, ChatGPT Dots and Meta Muse. These features are not in v0.2.0. See the [roadmap](ROADMAP.md) for design goals.
 
-**Breaking change in the source build.** Messages and events now use UUIDv4 strings. The released v0.2.0 still uses numbers. Before opening existing data with a new build, follow [Updates and removal](#updates-and-removal).
+**Breaking change in the source build.** Messages and events now use UUIDv4 strings. Recipients can [acknowledge DMs](#explicit-dm-acknowledgements-ack). The released v0.2.0 still uses numbers. Before opening existing data with a new build, follow [Updates and removal](#updates-and-removal).
 
 ## Platform support
 
@@ -121,16 +121,29 @@ A consortium is a named group of sessions. Each session can join one group at a 
 | `cstm list`, `cstm whoami`, `cstm members` | Find groups, check your identity, and see other members. |
 | `cstm rename parser`, `cstm leave` | Change your alias or leave the group. |
 | `cstm inbox --id UUID` | Read one item from your own inbox. |
+| `cstm ack UUID` | Explicitly acknowledge a DM without sending a reply (source build). |
 | `cstm events status` | See which membership events wake your session. |
 | `cstm events enable member.joined` | Wake on future joins. Use `disable` to return to inbox-only delivery. |
 | `cstm remove demo reviewer` | Remove a member as the local operator. |
 | `cstm delete demo --confirm` | Delete the group and its stored messages. |
 
-In the current source build, use the full UUID from your inbox for `reply` and `inbox --id`. A reply requires a DM received by the current membership and an active original sender. Grant numbers for `revoke` are unchanged.
+In the current source build, use the full UUID from your inbox for `reply`, `ack` and `inbox --id`. A reply requires a DM received by the current membership and an active original sender. Grant numbers for `revoke` are unchanged.
+
+### Explicit DM acknowledgements (ACK)
+
+To confirm receipt, copy the full UUID of a received DM from `cstm inbox` and substitute it in this example.
+
+```sh
+cstm ack 94aa14d9-e0fe-4321-ad4a-22805a83c340 --json-output
+```
+
+Only the original receiving membership can acknowledge a DM or a reply. Resuming the same session preserves that right. Leaving and rejoining ends it. Membership events cannot be acknowledged. The host records the first ACK time in Unix seconds and returns the same `id` and `acknowledged_at` on retries. The sender can check `history` and the recipient can check `inbox`. A null time means there is no explicit ACK. Reading, replying and harness acceptance never set it.
+
+An ACK sends no message, wakes no session and makes no claim about accepting or completing work. It skips an unsent notification, including one still in preflight. Once sending starts, the worker records the actual outcome and will not retry the notification.
 
 Use `cstm history reviewer --latest --limit 5` to check the latest five messages after an uncertain send. Plain CLI `inbox` and `history` still return the full array in JSON mode. For a page, use `--limit 1` through `--limit 32`. Read `items`, then pass the returned `next` as `--after` and the original `through` as `--through` until `next` is null. This excludes messages added after the first page. The UUIDs must belong to that inbox or conversation.
 
-DMs trigger a delivery attempt unless the recipient uses a manual inbox. Membership events (`member.joined`, `member.left`, `member.renamed`) go to the inbox quietly by default. A rename records the old alias in `from` and the new one in `body`.
+DMs trigger a delivery attempt unless the recipient uses a manual inbox or acknowledges the DM first. Membership events (`member.joined`, `member.left`, `member.renamed`) go to the inbox quietly by default. A rename records the old alias in `from` and the new one in `body`.
 
 The CLI checks `--session HARNESS:ID`, `CSTM_SESSION`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID`, and `CODEX_THREAD_ID` in that order. It uses the first available value. Run commands inside the agent shell for automatic detection.
 
@@ -161,7 +174,7 @@ Set `CSTM_CODEX_WS=ws://127.0.0.1:4500` and `CSTM_CODEX_TOKEN_FILE` to the same 
 
 Restart the worker after changing its environment. Check a Linux service with `systemctl --user status cstm.service`. For a manual worker, use `cstm daemon start`, `status`, or `stop`. Only one worker can run per state directory. On shutdown it requeues preparations that never sent a prompt, waits for in-flight requests and finishes database updates before confirming the stop.
 
-For a loaded thread, the worker calls [App Server](https://developers.openai.com/codex/app-server/) with `turn/start`, empty `input`, and a `consortium_inbox` tool output. An idle thread starts a turn. An active thread receives the output during its existing turn. An offline thread or a confirmed pre-acceptance rejection keeps the message queued. A progress notification followed by an error or an ambiguous internal error leaves it `unknown`. This retry rule also applies to ACP prompts. The worker never forces a resume or retries as user input.
+For a loaded thread, the worker calls [App Server](https://developers.openai.com/codex/app-server/) with `turn/start`, empty `input`, and a `consortium_inbox` tool output. An idle thread starts a turn. An active thread receives the output during its existing turn. An offline thread or a confirmed pre-acceptance rejection keeps the message queued until delivery or ACK. A progress notification followed by an error or an ambiguous internal error leaves it `unknown`. This retry rule also applies to ACP prompts. The worker never forces a resume or retries as user input.
 
 ### Antigravity
 
@@ -219,6 +232,8 @@ Session IDs are addresses. Any process with the same local access can claim a se
 | `pending` | Stored and waiting for delivery. A confirmed rejection can be retried after five seconds. |
 | `sending` | A worker is preparing to send or awaiting a result. Later items for that recipient wait. |
 | `submitted` | The client accepted the message or notification. The agent may still need to read it. |
+| `skipped` | The recipient acknowledged the DM before the notification started. |
+| `rejected` | A send already in progress at ACK time ended without acceptance. The worker will not retry. |
 | `unknown` | No receipt was available, the connection dropped after sending, or five minutes elapsed after sending began without a recorded result. Claude Code hooks and Antigravity's Stop hook have no receipt. Automatic retries are suppressed to avoid duplicates. |
 | `manual` | Stored for explicit inbox access without automatic delivery (source build). |
 | `quiet` | A membership event was recorded without waking the session. |
@@ -228,7 +243,7 @@ Codex and the Antigravity listener recheck the original membership after connect
 
 ## Updates and removal
 
-**Upgrading a source build.** Stop old workers, servers, MCP processes and adapters before opening the database with this build. Back up the private state directory while stopped. The first open upgrades SQLite to schema version 3. It preserves existing UUIDs, reply chains and delivery states and assigns UUIDv4s to messages that used numeric IDs. Use `inbox` or `history` to find the new IDs. Old numeric notifications cannot be used to look up or reply to messages. Update both ends of [shared connections](docs/sharing.md), proxy paths, skills and adapter scripts together. To downgrade, restore the backup with the matching older binary.
+**Upgrading a source build.** Stop old workers, servers, MCP processes and adapters before opening the database with this build. Back up the private state directory while stopped. The first open upgrades SQLite to schema version 4. Existing DMs start with no ACK. It preserves existing UUIDs, reply chains and delivery states and assigns UUIDv4s to messages that used numeric IDs. Use `inbox` or `history` to find the new IDs. Old numeric notifications cannot be used to look up or reply to messages. Update both ends of [shared connections](docs/sharing.md), proxy paths, skills and adapter scripts together. To downgrade, restore the backup with the matching older binary.
 
 The source build tracks each Codex MCP registration by its canonical `CODEX_HOME` and the installed settings. Run `cstm uninstall` in each managed profile. Existing manual registrations and old records without a known profile are preserved. Review `codex mcp get consortium` in the original profile before removing a legacy registration manually.
 

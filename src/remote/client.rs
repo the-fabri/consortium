@@ -1,4 +1,4 @@
-use super::{random_key, read_key, sync, valid_key};
+use super::{ack, random_key, read_key, sync, valid_key};
 use crate::{Command, actions, message, store};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -371,8 +371,13 @@ impl Route {
     }
     pub fn execute(self, db: &mut Connection, cmd: Command) -> Result<Value> {
         let args = actions::encode(&cmd)?;
-        let request = json!({"op":"call","handle":self.handle,"harness":self.harness,"args":args});
+        let mut request =
+            json!({"op":"call","handle":self.handle,"harness":self.harness,"args":args});
         let result = match &cmd {
+            Command::Ack { id } => {
+                request["notification"] = json!(ack::prepare(db, &self.link, self.member, *id)?);
+                self.link.post(&request)
+            }
             Command::Leave => self.link.depart(db, Some(self.member), request),
             Command::Inbox { id: None, page } | Command::History { page, .. }
                 if !page.requested() =>
@@ -392,6 +397,16 @@ impl Route {
         );
         let value = match result {
             Err(e) => {
+                if let Command::Ack { id } = cmd {
+                    if e.is::<Rejected>() {
+                        ack::undo_attempt(&tx, self.member, id)?;
+                        tx.commit()?;
+                        return Err(e);
+                    }
+                    return Err(e.context(format!(
+                        "ACK unconfirmed; retry ack {id} to resolve this notification"
+                    )));
+                }
                 if matches!(cmd, Command::Join { .. }) {
                     let attempts: i64 = tx.query_row(
                         "SELECT joining FROM bindings WHERE member=?",
@@ -425,6 +440,11 @@ impl Route {
             bail!("no remote membership; released the local reservation");
         }
         match cmd {
+            Command::Ack { id } => {
+                ack::confirm(&tx, self.member, id, &value).with_context(|| {
+                    format!("ACK unconfirmed; retry ack {id} to resolve this notification")
+                })?
+            }
             Command::Join { .. } => {
                 ensure!(value["joined"].is_string(), "join was not confirmed");
                 ensure!(value["alias"].is_string(), "missing remote alias");

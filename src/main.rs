@@ -72,6 +72,15 @@ enum Command {
         id: Uuid,
         body: String,
     },
+    /// Acknowledge a received DM without replying and skip any unsent notification.
+    ///
+    /// Only the original recipient can acknowledge a DM. Repeating the command
+    /// keeps the first ACK time. If sending has started, its result is preserved.
+    Ack {
+        /// Full UUIDv4 from the current inbox
+        #[arg(value_parser = message::parse, value_name = "UUID")]
+        id: Uuid,
+    },
     /// Show received DMs and membership events
     Inbox {
         /// Only show this message from your own inbox

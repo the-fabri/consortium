@@ -334,7 +334,9 @@ fn messages(v: &Value, s: &Style, heading: &str) -> String {
             Some("submitted") => s.ok("✓ Submitted"),
             Some("pending") => s.warn("○ Pending"),
             Some("sending") => s.accent("↗ Sending"),
-            Some("unknown") => s.warn("? Receipt unknown"),
+            Some("unknown") => s.warn("? Delivery unknown"),
+            Some("skipped") => s.muted("Notification skipped"),
+            Some("rejected") => s.warn("Notification not accepted"),
             Some("manual") => s.muted("Manual inbox"),
             Some("quiet") => s.muted("Inbox only"),
             Some("cancelled") => s.muted("× Cancelled"),
@@ -344,8 +346,16 @@ fn messages(v: &Value, s: &Style, heading: &str) -> String {
             .as_str()
             .map(|id| format!("  ↳ #{}", clean(id)))
             .unwrap_or_default();
+        let ack = if row["acknowledged_at"].is_i64() {
+            format!(
+                "  ·  {}",
+                s.ok(&format!("ACK {}", timestamp(&row["acknowledged_at"])))
+            )
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "\n  {}  {}{reply}  ·  {}  ·  {state}",
+            "\n  {}  {}{reply}  ·  {}  ·  {state}{ack}",
             s.accent(&format!("#{}", text(&row["id"]))),
             s.title(&route),
             s.muted(&timestamp(&row["created"]))
@@ -402,6 +412,11 @@ pub fn render(command: &Command, v: &Value) -> String {
             }
         ),
         Leave => format!("{ok} Left as @{}", text(&v["left"])),
+        Ack { .. } => format!(
+            "{ok} Acknowledged #{} · {}",
+            text(&v["id"]),
+            timestamp(&v["acknowledged_at"])
+        ),
         Remove { name, .. } => format!("{ok} Removed @{} from {}", text(&v["left"]), clean(name)),
         Rename { .. } => format!("{ok} Renamed to @{}", text(&v["alias"])),
         Whoami => format!(

@@ -59,6 +59,7 @@ def adapter_check(api):
     schema = bound("one", rpc("tools/list", {}))["result"]["tools"][0]["inputSchema"]
     actions = schema["properties"]["action"]["enum"]
     assert "events" in actions and "create" not in actions
+    assert "ack" in actions
     for sid in ("one", "two"):
         read_result(bound(sid, tool(action="join", name="lab", alias="worker-" + sid)))
     message = api(action="send", alias="worker-two", body="wake only two")
@@ -97,6 +98,13 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"status": "submi
     assert "wake only two" in delivery["params"]["text"]
     reply = tool(action="reply", id=message["id"], body="got it")
     assert bound("one", reply)["result"]["isError"]
+    ack = tool(action="ack", id=message["id"])
+    assert bound("one", ack)["result"]["isError"]
+    first = read_result(bound("two", ack))
+    assert read_result(bound("two", ack)) == first
+    delivered = api(action="history", alias="worker-two")[-1]
+    assert delivered["state"] == "submitted"
+    assert delivered["acknowledged_at"] == first["acknowledged_at"]
     read_result(bound("two", reply))
     assert api(action="history", alias="worker-two")[-1]["reply_to"] == message["id"]
 
@@ -170,6 +178,7 @@ def check(url):
     fields = content["application/json"]["schema"]["properties"]
     assert set(fields) == set(schema)
     assert fields["action"] == schema["action"]
+    assert "ack" in schema["action"]["enum"]
     assert fields["id"] == schema["id"]
     for key in ("limit", "after", "through", "latest"):
         assert fields[key] == schema[key]
@@ -184,9 +193,17 @@ def check(url):
     message = api(action="send", alias="grok", body="hello")
     assert message["state"] == "manual"
     (item,) = read_result(post(path, header, tool(action="inbox", id=message["id"])))
-    assert item["body"] == "hello"
+    assert item["body"] == "hello" and item["acknowledged_at"] is None
     read_result(post(path, header, tool(action="reply", id=item["id"], body="review")))
-    assert api(action="history", alias="grok")[-1]["reply_to"] == item["id"]
+    original, reply = api(action="history", alias="grok")
+    assert reply["reply_to"] == item["id"] and original["acknowledged_at"] is None
+    ack = read_result(post(path, header, tool(action="ack", id=item["id"])))
+    assert (
+        api(action="history", alias="grok")[0]["acknowledged_at"]
+        == ack["acknowledged_at"]
+    )
+    accepted = api(action="ack", id=reply["id"])
+    assert accepted == api(action="ack", id=reply["id"])
     recent = api(action="history", alias="grok", limit=1, latest=True)
     assert recent["items"][0]["reply_to"] == item["id"]
     assert recent["next"] is None
@@ -222,8 +239,9 @@ def check(url):
             read_result(send(tool(action="join", name="demo", alias="dot")))["alias"]
             == "dot"
         )
-        api(action="send", alias="dot", body="for dot")
+        sent = api(action="send", alias="dot", body="for dot")
         assert read_result(send(tool(action="inbox")))[-1]["body"] == "for dot"
+        assert read_result(send(tool(action="ack", id=sent["id"])))["id"] == sent["id"]
         cli("revoke", "demo", str(grant))
         out, err = child.communicate(json.dumps(tool(action="inbox")) + "\n", timeout=5)
         assert not out and child.returncode != 0 and "revoked" in err
@@ -262,6 +280,8 @@ def check(url):
     profile = "primary"
     item = hermes("second", action="inbox")[-1]
     assert item["body"] == "only for second"
+    assert "error" in hermes("first", action="ack", id=item["id"], session="second")
+    assert hermes("second", action="ack", id=item["id"])["id"] == item["id"]
     hermes("second", action="reply", id=item["id"], body="received")
     assert api(action="history", alias="second")[-1]["body"] == "received"
     assert "error" in hermes("first", action="create", name="unauthorized")
@@ -277,6 +297,7 @@ def check(url):
         sent = api(action="send", alias="third", body="remote manual")
         assert sent["state"] == "manual"
         assert hermes("third", action="inbox")[-1]["id"] == sent["id"]
+        assert hermes("third", action="ack", id=sent["id"])["id"] == sent["id"]
         hermes("third", action="reply", id=sent["id"], body="remote reply")
         assert api(action="history", alias="third")[-1]["reply_to"] == sent["id"]
         adapter_check(api)

@@ -53,6 +53,25 @@ SELECT id,uuid,sender,recipient,kind,state,due,
                 'reply_to',reply_to,'state',state,'created',created) AS payload
 FROM messages;
 
+-- A remote inbox can be read and acknowledged before the worker has even
+-- imported the DM. Key the local suppression by membership and host UUID.
+-- Only the host assigns the timestamp. A client may have unconfirmed calls.
+CREATE TABLE IF NOT EXISTS acknowledgements(
+    recipient INTEGER NOT NULL REFERENCES members ON DELETE CASCADE,
+    uuid TEXT NOT NULL,
+    acknowledged_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    -- A refusal while the ACK response is outstanding must survive retries.
+    sending_at_request INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(recipient,uuid)
+) WITHOUT ROWID;
+-- Keep receipt metadata out of prompts, sync offers and membership events.
+CREATE VIEW IF NOT EXISTS correspondence AS
+SELECT e.id,e.uuid,e.sender,e.recipient,e.kind,
+    CASE WHEN e.kind='dm' THEN json_set(e.payload,'$.acknowledged_at',a.acknowledged_at)
+         ELSE e.payload END AS payload
+FROM entries e LEFT JOIN acknowledgements a USING(recipient,uuid);
+
 -- The host stores only credential digests. A grant belongs to exactly one
 -- room. Remote session addresses use @<grant>:<handle>, outside the local
 -- session grammar. Never reuse a grant number after revocation.

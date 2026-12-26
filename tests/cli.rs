@@ -46,7 +46,11 @@ fn membership_boundaries_survive_restart_and_alias_reuse() {
         .unwrap()
         .to_owned();
     run(a, &["rename", "alice2"]);
-    for args in [&["reply", "2", "no"][..], &["inbox", "--id", "2"][..]] {
+    for args in [
+        &["reply", "2", "no"][..],
+        &["inbox", "--id", "2"][..],
+        &["ack", "2"][..],
+    ] {
         let rejected = cli(&dir, b, args);
         assert!(!rejected.status.success());
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("UUIDv4"));
@@ -64,6 +68,57 @@ fn membership_boundaries_survive_restart_and_alias_reuse() {
     run(a, &["delete", "project", "--confirm"]);
     run(a, &["join", "other", "--as", "alice"]);
     assert_eq!(run(a, &["inbox"]).as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn only_the_original_recipient_can_explicitly_ack_a_dm() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |id, args: &[&str]| run(&dir, id, args);
+    let (a, b, c) = ("codex:a", "agy:b", "codex:c");
+    run(a, &["create", "r"]);
+    run(a, &["join", "r", "--as", "a"]);
+    run(b, &["join", "r", "--as", "b"]);
+    run(c, &["join", "r", "--as", "c"]);
+    let event = &run(b, &["inbox"])[0];
+    assert!(event.get("acknowledged_at").is_none());
+    assert!(
+        !cli(&dir, b, &["ack", event["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    let sent = run(a, &["send", "b", "test"]);
+    let id = sent["id"].as_str().unwrap();
+    for sid in [a, c] {
+        assert!(!cli(&dir, sid, &["ack", id]).status.success());
+    }
+    let inbox = || run(b, &["inbox", "--id", id]);
+    assert_eq!(inbox()[0].get("acknowledged_at"), Some(&Value::Null));
+    let reply = run(b, &["reply", id, "answer"]);
+    assert!(run(a, &["history", "b"])[0]["acknowledged_at"].is_null());
+    run(b, &["rename", "reader"]);
+    let ack = run(b, &["ack", id]);
+    assert_eq!(ack["id"], id);
+    assert!(ack["acknowledged_at"].is_i64());
+    assert_eq!(inbox()[0]["acknowledged_at"], ack["acknowledged_at"]);
+    assert_eq!(inbox()[0]["state"], "skipped");
+    let history = run(a, &["history", "reader", "--limit", "2"]);
+    assert_eq!(history["items"].as_array().unwrap().len(), 2);
+    assert_eq!(history["items"][0], inbox()[0]);
+    assert_eq!(history["items"][1]["reply_to"], id);
+    assert!(history["items"][1]["acknowledged_at"].is_null());
+    run(a, &["ack", reply["id"].as_str().unwrap()]);
+    // Set a distinct first time without waiting for a clock tick.
+    let db = rusqlite::Connection::open(dir.path().join("state/state.sqlite")).unwrap();
+    db.execute(
+        "UPDATE acknowledgements SET acknowledged_at=123 WHERE uuid=?",
+        [id],
+    )
+    .unwrap();
+    assert_eq!(run(b, &["ack", id])["acknowledged_at"], 123);
+    run(b, &["leave"]);
+    run(b, &["join", "r", "--as", "reader"]);
+    assert!(!cli(&dir, b, &["ack", id]).status.success());
+    assert_eq!(run(b, &["inbox"]), serde_json::json!([]));
 }
 
 #[test]
@@ -172,6 +227,11 @@ fn human_views_and_json_share_data_but_not_terminal_controls() {
     let rows: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(rows[1]["body"], body);
     assert_eq!(rows, run(&dir, "codex:a", &["inbox"]));
+    let id = rows[1]["id"].as_str().unwrap();
+    assert!(view(&["ack", id]).contains(&format!("Acknowledged #{id}")));
+    let history = view(&["history", "검토자"]);
+    assert!(history.contains("Notification skipped") && history.contains("ACK "));
+    assert!(!history.contains('\x1b'));
     let prefs: Value = serde_json::from_str(&view(&["events", "status", "--json-output"])).unwrap();
     assert_eq!(prefs, serde_json::json!({"wake_on":[]}));
 }

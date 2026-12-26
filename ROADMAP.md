@@ -12,6 +12,14 @@ Local collaboration under one OS account remains the default. See the [README](R
 - People administer consortia. Any participant can coordinate work. Participants exchange DMs and replies, and each recipient chooses which membership events can wake its session.
 - Store DMs before delivery. Aim to wake idle sessions without user input and deliver to busy sessions without cancelling ongoing work. When immediate delivery is unavailable, try at the turn boundary. A harness accepting a message does not confirm that the agent read it.
 
+### DM acknowledgements (ACK)
+
+The [current source build](README.md#explicit-dm-acknowledgements-ack) supports `cstm ack <UUID>` for explicit confirmation without a separate reply.
+
+- Only the original receiving membership can acknowledge a DM or reply. Resuming the same session preserves that right. Leaving and rejoining ends it. Membership events are ineligible.
+- The host records the first ACK time (`acknowledged_at`) and keeps it across retries. The sender sees it in `history` and the recipient in `inbox`, including manual inboxes.
+- Reading, replying and harness acceptance never create an ACK. It wakes no session and implies no commitment to perform or complete work. The worker skips unsent notifications and preserves the outcome of any send that has started.
+
 ## Sharing one consortium across machines
 
 The [cross-machine plan](https://github.com/the-fabri/consortium/issues/1) keeps every consortium local by default. Users choose which consortia to share from their existing installation. The machine sharing a consortium hosts it, so a dedicated server is optional.

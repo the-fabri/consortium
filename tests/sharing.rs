@@ -573,6 +573,244 @@ fn both_machines_can_host_and_receive_even_when_names_and_row_numbers_collide() 
 }
 
 #[test]
+fn ack_is_scoped_to_the_receiving_membership_even_on_loopback() {
+    let d = Device::new();
+    let (a, b) = ("mock:writer", "agy:reader");
+    d.ok(a, &["create", "work"]);
+    d.ok(a, &["join", "work", "--as", "writer"]);
+    let (invite, _) = d.share(false);
+    let server = d.server();
+    d.ok(
+        b,
+        &[
+            "connect", "copy", "--server", &server.1, "--invite", &invite,
+        ],
+    );
+    d.ok(b, &["join", "copy", "--as", "reader"]);
+    let dm = d.ok(a, &["send", "reader", "loopback"]);
+    let id = dm["id"].as_str().unwrap();
+    d.ok(b, &["sync", "copy"]);
+    d.reject(a, &["ack", id]);
+    let result = d.ok(b, &["ack", id]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&d.hook(b).stdout).unwrap(),
+        json!({})
+    );
+    let history = d.ok(a, &["history", "reader"]);
+    assert_eq!(history[0]["state"], "skipped");
+    assert_eq!(history[0]["acknowledged_at"], result["acknowledged_at"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_offers_and_lost_ack_responses_never_wake_the_recipient() {
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+    use std::{sync::Arc, time::Duration};
+    use tokio::{net::TcpListener, sync::Notify, time::timeout};
+
+    let (h, c, server) = pair();
+    let sid = "agy:one";
+    let db = c.db();
+    let key: String = db
+        .query_row("SELECT credential FROM links", [], |r| r.get(0))
+        .unwrap();
+    let endpoint = format!("{}/v2/link", server.1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}/v2/link", listener.local_addr().unwrap());
+    let use_endpoint = |url: &str| db.execute("UPDATE links SET endpoint=?", [url]).unwrap();
+    let offered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let handler = {
+        let offered = offered.clone();
+        let release = release.clone();
+        let endpoint = endpoint.clone();
+        move |Json(req): Json<Value>| {
+            let (endpoint, key) = (endpoint.clone(), key.clone());
+            let (offered, release) = (offered.clone(), release.clone());
+            async move {
+                let sync = req["op"] == "sync";
+                let reply = tokio::task::spawn_blocking(move || {
+                    ureq::post(&endpoint)
+                        .config()
+                        .proxy(None)
+                        .build()
+                        .header("Authorization", format!("Bearer {key}"))
+                        .send_json(req)
+                        .unwrap()
+                        .body_mut()
+                        .read_json::<Value>()
+                        .unwrap()
+                })
+                .await
+                .unwrap();
+                if sync {
+                    offered.notify_one();
+                    release.notified().await;
+                    Json(reply).into_response()
+                } else {
+                    // Lose the response after the host has committed the ACK.
+                    StatusCode::BAD_GATEWAY.into_response()
+                }
+            }
+        }
+    };
+    let stub = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/v2/link", post(handler)))
+            .await
+            .unwrap();
+    });
+    let first = h.ok(sid, &["send", "bob", "delayed offer"]);
+    use_endpoint(&proxy);
+    let sync = tokio::process::Command::from(c.command(sid))
+        .args(["sync", "remote"])
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(5), offered.notified())
+        .await
+        .unwrap();
+    use_endpoint(&endpoint);
+    c.ok(sid, &["ack", first["id"].as_str().unwrap()]);
+    release.notify_one();
+    let result = sync.wait_with_output().await.unwrap();
+    assert!(result.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["imported"],
+        0
+    );
+    assert_eq!(h.state(&first), "skipped");
+    let second = h.ok(sid, &["send", "bob", "lost response"]);
+    let id = second["id"].as_str().unwrap();
+    c.ok(sid, &["sync", "remote"]);
+    use_endpoint(&proxy);
+    c.reject(sid, &["ack", id]);
+    assert_eq!(h.state(&second), "skipped");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&c.hook(sid).stdout).unwrap(),
+        json!({})
+    );
+    use_endpoint(&endpoint);
+    let third = h.ok(sid, &["send", "bob", "next"]);
+    assert_eq!(c.ok(sid, &["sync", "remote"])["imported"], 1);
+    assert_eq!(c.state(&second), "skipped");
+    assert!(String::from_utf8_lossy(&c.hook(sid).stdout).contains(third["id"].as_str().unwrap()));
+    let at = h.ok(sid, &["history", "bob"])[1]["acknowledged_at"].clone();
+    assert_eq!(c.ok(sid, &["ack", id])["acknowledged_at"], at);
+
+    // The worker starts before ACK, then a refusal puts the job back in
+    // pending while the client still lacks the host's confirmation.
+    let fourth = h.ok(sid, &["send", "bob", "in flight"]);
+    let id = fourth["id"].as_str().unwrap();
+    c.ok(sid, &["sync", "remote"]);
+    db.execute(
+        "UPDATE messages SET state='sending',due=unixepoch()+300 WHERE uuid=?",
+        [id],
+    )
+    .unwrap();
+    use_endpoint(&proxy);
+    c.reject(sid, &["ack", id]);
+    db.execute(
+        "UPDATE messages SET state='pending',due=0 WHERE uuid=?",
+        [id],
+    )
+    .unwrap();
+    use_endpoint(&endpoint);
+    c.ok(sid, &["ack", id]);
+    assert_eq!(h.state(&fourth), "rejected");
+    assert_eq!(c.state(&fourth), "rejected");
+    stub.abort();
+}
+
+#[test]
+fn remote_ack_skips_only_unsent_notifications_and_preserves_unreported_results() {
+    let (h, c, _server) = pair();
+    let sid = "agy:one";
+    let send = |body| h.ok(sid, &["send", "bob", body]);
+    let ack = |dm: &Value| c.ok(sid, &["ack", dm["id"].as_str().unwrap()]);
+    let sync = || c.ok(sid, &["sync", "remote"])["imported"].clone();
+    let hook = || serde_json::from_slice::<Value>(&c.hook(sid).stdout).unwrap();
+    let first = send("read first");
+    let second = send("read before sync");
+    assert_eq!(sync(), 1);
+    // Only the head is on this machine. The host can acknowledge either.
+    let saved = ack(&second);
+    assert_eq!(ack(&second), saved);
+    assert_eq!(h.state(&second), "skipped");
+    let first_ack = ack(&first);
+    assert_eq!(h.state(&first), "skipped");
+    assert_eq!(c.state(&first), "skipped");
+    assert_eq!(sync(), 0);
+    assert_eq!(hook(), json!({}));
+    let next = send("real delivery");
+    assert_eq!(sync(), 1);
+    assert!(hook()["reason"].as_str().unwrap().contains("real delivery"));
+    assert_eq!(h.state(&next), "pending");
+    assert_eq!(c.state(&next), "unknown");
+    let next_ack = ack(&next);
+    assert_eq!(h.state(&next), "unknown");
+    assert_eq!(sync(), 0);
+    let history = h.ok(sid, &["history", "bob"]);
+    assert_eq!(history.as_array().unwrap().len(), 3);
+    for (row, result) in history
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([first_ack, saved, next_ack])
+    {
+        assert_eq!(row["id"], result["id"]);
+        assert!(result["acknowledged_at"].is_i64());
+        assert_eq!(row["acknowledged_at"], result["acknowledged_at"]);
+    }
+    assert_eq!(c.ok(sid, &["inbox", "--limit", "3"])["items"], history);
+    c.ok(sid, &["leave"]);
+    c.ok(sid, &["join", "remote", "--as", "bob"]);
+    c.reject(sid, &["ack", first["id"].as_str().unwrap()]);
+}
+
+#[test]
+fn remote_ack_distinguishes_preparation_from_an_in_flight_notification() {
+    let (h, c, _server) = pair();
+    let sid = "agy:one";
+    let sync = || c.ok(sid, &["sync", "remote"])["imported"].clone();
+    for state in ["preparing", "submitted", "sending", "rejected"] {
+        let dm = h.ok(sid, &["send", "bob", state]);
+        let id = dm["id"].as_str().unwrap();
+        assert_eq!(sync(), 1);
+        c.db().execute(
+            "UPDATE messages SET state=CASE ?1 WHEN 'submitted' THEN 'submitted' ELSE 'sending' END,
+             preparation=CASE ?1 WHEN 'preparing' THEN 'token' END, due=unixepoch()+300 WHERE uuid=?2",
+            [state,id],
+        ).unwrap();
+        let result = c.ok(sid, &["ack", id]);
+        let expected = match state {
+            "preparing" => "skipped",
+            "submitted" => "submitted",
+            _ => {
+                assert_eq!(c.state(&dm), "sending");
+                assert_eq!(h.state(&dm), "pending");
+                let final_state = if state == "rejected" {
+                    "rejected"
+                } else {
+                    "submitted"
+                };
+                c.db()
+                    .execute(
+                        "UPDATE messages SET state=? WHERE uuid=?",
+                        [final_state, id],
+                    )
+                    .unwrap();
+                final_state
+            }
+        };
+        assert_eq!(sync(), 0);
+        assert_eq!(h.state(&dm), expected);
+        assert_eq!(c.state(&dm), expected);
+        assert_eq!(c.ok(sid, &["ack", id]), result);
+        assert_eq!(h.state(&dm), expected);
+    }
+}
+
+#[test]
 fn durable_import_uses_host_ids_and_does_not_redeliver_after_receipt_loss() {
     let (h, c, _server) = pair();
     let sid = "agy:one";
@@ -661,6 +899,7 @@ fn manual_credentials_are_room_bound_and_revocation_is_immediate() {
         json!("018f5097-4311-7a50-8965-2188013a8b21"),
     ] {
         assert_eq!(call("/v2/manual", json!({"action":"inbox","id":id})).0, 400);
+        assert_eq!(call("/v2/manual", json!({"action":"ack","id":id})).0, 400);
         assert_eq!(
             call("/mcp", req(json!({"action":"reply","id":id,"body":"bad"}))).1["result"]["isError"],
             true
@@ -688,6 +927,21 @@ fn manual_credentials_are_room_bound_and_revocation_is_immediate() {
         200
     );
     assert_eq!(c.ok(sid, &["history", "bot"])[1]["body"], "reply");
+    assert!(c.ok(sid, &["history", "bot"])[0]["acknowledged_at"].is_null());
+    let args = json!({"action":"ack","id":sent["id"],"acknowledged_at":123});
+    let (status, ack) = call("/v2/manual", args.clone());
+    assert_eq!(status, 200);
+    assert!(ack["acknowledged_at"].as_i64().unwrap() > 123);
+    let (_, repeated) = call("/mcp", req(args));
+    assert_eq!(
+        serde_json::from_str::<Value>(repeated["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap(),
+        ack
+    );
+    let history = c.ok(sid, &["history", "bot"]);
+    assert_eq!(history[0]["state"], "manual");
+    assert_eq!(history[0]["acknowledged_at"], ack["acknowledged_at"]);
+    assert_eq!(history.as_array().unwrap().len(), 2);
     h.ok(sid, &["revoke", "work", &grant.to_string()]);
     assert_eq!(call("/mcp", req(json!({"action":"inbox"}))).0, 401);
     assert_eq!(c.ok(sid, &["members"]).as_array().unwrap().len(), 2);

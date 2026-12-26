@@ -1,6 +1,6 @@
 //! All authorization and the corresponding state change share one SQLite
 //! transaction, including for long-lived stdio connections.
-use super::{random_key, sync, valid_key};
+use super::{ack, random_key, sync, valid_key};
 use crate::{Command, actions, mcp, store};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -225,12 +225,18 @@ impl Grant {
                     self.cancel_missing(db, handle)?;
                     return Ok(json!({"inactive":true}));
                 }
-                self.participant(
-                    db,
-                    handle,
-                    h,
-                    actions::parse(&args, actions::Access::Participant)?,
-                )
+                let command = actions::parse(&args, actions::Access::Participant)?;
+                let ack_id = match command {
+                    Command::Ack { id } => Some(id),
+                    _ => None,
+                };
+                let result = self.participant(db, handle, h, command)?;
+                if let Some(id) = ack_id {
+                    let member = store::membership(db, &self.address(handle))?
+                        .context("no such participant")?;
+                    ack::record(db, member, id, &req["notification"])?;
+                }
+                Ok(result)
             }
             _ => bail!("unsupported operation"),
         }

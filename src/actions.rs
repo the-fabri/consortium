@@ -50,6 +50,9 @@ pub fn parse(a: &Value, access: Access) -> Result<Command> {
             id: message::id(&a["id"])?,
             body: field("body")?,
         },
+        "ack" => Command::Ack {
+            id: message::id(&a["id"])?,
+        },
         "rename" => Command::Rename {
             alias: field("alias")?,
         },
@@ -86,6 +89,7 @@ pub fn encode(cmd: &Command) -> Result<Value> {
         }
         Send { alias, body } => json!({"action":"send","alias":alias,"body":body}),
         Reply { id, body } => json!({"action":"reply","id":id,"body":body}),
+        Ack { id } => json!({"action":"ack","id":id}),
         Rename { alias } => json!({"action":"rename","alias":alias}),
         Leave => json!({"action":"leave"}),
         Events {
