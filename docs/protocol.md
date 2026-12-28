@@ -21,7 +21,7 @@ An invitation is exchanged once. Each secret has 32 random bytes encoded as lowe
 
 Handle generation is per membership. The host accepts a repeat of an active join with the original alias and harness after a lost response. Removed handles cannot join again. Leaving and joining anew generates a fresh handle. Revoke and unshare retire the corresponding remote memberships. Disconnecting a client normally revokes the grant on the host. Local-only removal cannot revoke a remote credential.
 
-An unresolved reservation blocks a second join. Only confirmed memberships participate in automatic sync, delivery and listener recovery. With an explicit sync, a client can send `resolve: true` for an unresolved handle. If it is missing, the host records that handle as cancelled under its grant before returning `active: false`. Calling `whoami` or `leave` for a missing handle performs the same cancellation and returns `{"inactive":true}`. A background poll cannot cancel an in-flight join.
+An unresolved reservation blocks a second join. Only confirmed memberships participate in automatic sync, delivery and listener recovery. With an explicit sync, a client can send `resolve: true` for an unresolved handle. If it is missing, the host records that handle as cancelled under its grant before returning `active: false`. Calling `whoami` or `leave` for a missing handle performs the same cancellation and returns `{"inactive":true}`. A background poll cannot cancel an in-flight join. Each definite rejection settles one attempted join. The client releases the reservation only when all attempts were refused. A late rejection cannot undo a confirmed join.
 
 ## Message references and pages
 

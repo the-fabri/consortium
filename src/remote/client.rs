@@ -438,24 +438,30 @@ impl Route {
         };
         self.ensure_current(&tx)?;
         let value = match result {
-            Err(e) => {
-                if matches!(cmd, Command::Join { .. }) {
-                    let attempts: i64 = tx.query_row(
-                        "SELECT joining FROM bindings WHERE member=?",
-                        [self.member],
-                        |r| r.get(0),
-                    )?;
-                    if attempts == 1 && e.is::<Rejected>() {
+            Err(e) if matches!(cmd, Command::Join { .. }) => {
+                if e.is::<Rejected>() {
+                    // A late refusal cannot undo a successful join (joining=0).
+                    let remaining = tx
+                        .query_row(
+                            "UPDATE bindings SET joining=joining-1
+                         WHERE member=? AND joining>0 RETURNING joining",
+                            [self.member],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()?;
+                    if remaining == Some(0) {
                         store::deactivate(&tx, self.member)?;
-                        tx.commit()?;
+                    }
+                    tx.commit()?;
+                    if remaining.is_none_or(|n| n == 0) {
                         return Err(e);
                     }
-                    return Err(e.context(
-                        "join unconfirmed; check whoami or sync when reconnected, repeat the original join, or leave to cancel",
-                    ));
                 }
-                return Err(e);
+                return Err(e.context(
+                    "join unconfirmed; check whoami or sync when reconnected, repeat the original join, or leave to cancel",
+                ));
             }
+            Err(e) => return Err(e),
             Ok(v) => v,
         };
         if value["inactive"] == true && matches!(cmd, Command::Whoami | Command::Leave) {

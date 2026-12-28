@@ -715,6 +715,15 @@ impl InterruptedLink {
                     if fault == "drop-request" {
                         return StatusCode::BAD_GATEWAY.into_response();
                     }
+                    if fault == "delay-refusal" {
+                        offered.notify_one();
+                        release.notified().await;
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error":"join refused"})),
+                        )
+                            .into_response();
+                    }
                     let fetch = req["args"]["action"] == "inbox";
                     let reply = tokio::task::spawn_blocking(move || {
                         ureq::post(&endpoint)
@@ -779,6 +788,41 @@ impl InterruptedLink {
 impl Drop for InterruptedLink {
     fn drop(&mut self) {
         self.stub.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_join_refusal_releases_only_its_own_reservation() {
+    let (_host, client, server) = pair();
+    let link = InterruptedLink::new(&client, &server).await;
+    for (sid, alias) in [("agy:retry", "bob"), ("agy:joined", "available")] {
+        let join = ["join", "remote", "--as", alias];
+        link.interrupt("delay-refusal");
+        let delayed = tokio::process::Command::from(client.command(sid))
+            .args(join)
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), link.offered.notified())
+            .await
+            .unwrap();
+        link.reconnect();
+        if alias == "bob" {
+            client.reject(sid, &join);
+            client.reject(sid, &["join", "work", "--as", "local"]);
+        } else {
+            client.ok(sid, &join);
+        }
+        link.release.notify_one();
+        let out = delayed.wait_with_output().await.unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("join refused"));
+        if alias == "bob" {
+            client.ok(sid, &["join", "work", "--as", "local"]);
+        } else {
+            assert_eq!(client.ok(sid, &["whoami"])["alias"], alias);
+        }
     }
 }
 
