@@ -87,47 +87,54 @@ pub async fn manage(action: Service) -> Result<Value> {
             let (stop, stopping) = tokio::sync::watch::channel(false);
             let shutdown = platform::shutdown(&dir);
             tokio::pin!(shutdown);
-            let control = loop {
-                tokio::select! {
-                    // Set up worker control before claiming any queued deliveries.
-                    biased;
-                    result = &mut shutdown => break result?,
-                    _ = sync_timer.tick() => {
-                        for name in crate::remote::links(&db)? {
-                            if syncing.insert(name.clone()) {
-                                let stopping = stopping.clone();
-                                transfers.spawn_blocking(move || {
-                                    // Keep transient outages local to this connection.
-                                    // The operator can inspect errors with cstm sync.
-                                    let _ = crate::remote::sync_until(&name,||*stopping.borrow());
-                                    name
-                                });
+            // A worker error also goes through shutdown. Keep the lock until
+            // all outstanding HTTP and harness operations have drained.
+            let control: Result<_> = async {
+                loop {
+                    tokio::select! {
+                        // Set up worker control before claiming any queued deliveries.
+                        biased;
+                        result = &mut shutdown => break result,
+                        _ = sync_timer.tick() => {
+                            for name in crate::remote::links(&db)? {
+                                if syncing.insert(name.clone()) {
+                                    let stopping = stopping.clone();
+                                    transfers.spawn_blocking(move || {
+                                        // Keep transient outages local to this connection.
+                                        // The operator can inspect errors with cstm sync.
+                                        let _ = crate::remote::sync_until(&name,||*stopping.borrow());
+                                        name
+                                    });
+                                }
                             }
                         }
-                    }
-                    Some(done) = transfers.join_next() => {
-                        syncing.remove(&done?);
-                    }
-                    _ = timer.tick(), if jobs.len() < 8 => {
-                        if let Some(preparation) = store::prepare(&mut db, "codex", None)? {
-                            jobs.spawn(deliver(preparation, stopping.clone()));
+                        Some(done) = transfers.join_next() => {
+                            syncing.remove(&done?);
+                        }
+                        _ = timer.tick(), if jobs.len() < 8 => {
+                            if let Some(preparation) = store::prepare(&mut db, "codex", None)? {
+                                jobs.spawn(deliver(preparation, stopping.clone()));
+                            }
+                        }
+                        Some(done) = jobs.join_next() => {
+                            done??;
                         }
                     }
-                    Some(done) = jobs.join_next() => {
-                        done??;
-                    }
                 }
-            };
+            }.await;
             stop.send_replace(true);
             // Both readiness and the daemon lock outlive all writes. Blocking
             // HTTP calls cannot be cancelled by dropping their JoinSet.
+            let mut drained = Ok(());
             while let Some(done) = jobs.join_next().await {
-                done??;
+                drained = drained.and(done.map_err(anyhow::Error::from).and_then(|job| job));
             }
             while let Some(done) = transfers.join_next().await {
-                done?;
+                drained = drained.and(done.map(|_| ()).map_err(anyhow::Error::from));
             }
-            control.finish(lock)?;
+            let control = control?;
+            drained?;
+            control.finish(lock).await?;
             Ok(json!({"running":false}))
         }
     }

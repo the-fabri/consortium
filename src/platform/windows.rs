@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    env, fs, io,
+    env, fs,
+    io::{self, Write},
     os::windows::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
@@ -128,12 +129,18 @@ fn clear_stop(path: &Path) -> io::Result<()> {
     }
 }
 
-pub struct Shutdown(fs::File);
+pub struct Shutdown {
+    ready: fs::File,
+    stop: PathBuf,
+}
 
 impl Shutdown {
-    pub fn finish(self, lock: fs::File) -> Result<()> {
+    pub async fn finish(self, lock: fs::File) -> Result<()> {
+        if self.stop.try_exists()? {
+            fs::rename(&self.stop, self.stop.with_file_name("daemon.stopped"))?;
+        }
         drop(lock);
-        drop(self.0);
+        drop(self.ready);
         Ok(())
     }
 }
@@ -149,17 +156,26 @@ pub async fn shutdown(dir: &Path) -> Result<Shutdown> {
             _ = sleep(Duration::from_millis(100)) => if stop.try_exists()? { break; }
         }
     }
-    clear_stop(&stop)?;
-    Ok(Shutdown(ready))
+    Ok(Shutdown { ready, stop })
 }
 
 pub async fn stop(dir: &Path) -> Result<()> {
     ensure!(running(dir).await?, "daemon is not running");
-    fs::write(dir.join("daemon.stop"), [])?;
+    // A crash releases the readiness lock too. Require the daemon to
+    // return this particular request only after its last successful write.
+    let request = uuid::Uuid::new_v4().to_string();
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(request.as_bytes())?;
+    file.persist_noclobber(dir.join("daemon.stop"))
+        .context("another stop is in progress")?;
     // Allow an in-flight network request to reach its ten second timeout.
     for _ in 0..400 {
         sleep(Duration::from_millis(50)).await;
         if !running(dir).await? {
+            ensure!(
+                fs::read_to_string(dir.join("daemon.stopped")).is_ok_and(|value| value == request),
+                "daemon did not confirm a clean shutdown. Check daemon.log and delivery history"
+            );
             return Ok(());
         }
     }

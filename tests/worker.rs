@@ -20,6 +20,11 @@ async fn local_worker_checks_identity_and_sends_authenticated_tool_output() {
 }
 
 #[tokio::test]
+async fn stop_reports_an_error_if_the_last_receipt_cannot_be_saved() {
+    deliver(Scenario::FailedDrain).await;
+}
+
+#[tokio::test]
 async fn progress_before_an_error_prevents_another_turn() {
     deliver(Scenario::Error(-32603, true, "unknown")).await;
     deliver(Scenario::Error(-32602, true, "unknown")).await;
@@ -33,6 +38,7 @@ async fn leaving_during_thread_read_prevents_a_turn_in_the_next_consortium() {
 
 enum Scenario {
     Accepted,
+    FailedDrain,
     Error(i32, bool, &'static str),
     Rejoin,
 }
@@ -68,6 +74,7 @@ async fn deliver(scenario: Scenario) {
         tokio::process::Command::from(command(target))
             .args(["daemon", "run"])
             .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .unwrap()
@@ -149,12 +156,20 @@ async fn deliver(scenario: Scenario) {
                     let mut stopping = tokio::process::Command::from(command(target))
                         .args(["daemon", "stop"])
                         .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::piped())
                         .kill_on_drop(true)
                         .spawn()
                         .unwrap();
                     sleep(Duration::from_millis(300)).await;
                     assert!(stopping.try_wait().unwrap().is_none());
                     stop = Some(stopping);
+                    if matches!(scenario, Scenario::FailedDrain) {
+                        rusqlite::Connection::open(home.path().join("state/state.sqlite"))
+                            .unwrap().execute_batch(
+                                "CREATE TRIGGER fail_receipt BEFORE UPDATE OF state ON messages
+                                 WHEN NEW.state='submitted' BEGIN SELECT RAISE(ABORT,'failed receipt'); END;"
+                            ).unwrap();
+                    }
                     json!({"turn":{"id":"accepted"}})
                 }
                 _ => panic!("unexpected method: {method}"),
@@ -167,6 +182,16 @@ async fn deliver(scenario: Scenario) {
             if method == "turn/start" {
                 break;
             }
+        }
+        if matches!(scenario, Scenario::FailedDrain) {
+            let stopped = stop.unwrap().wait_with_output().await.unwrap();
+            let daemon = child.wait_with_output().await.unwrap();
+            assert!(!stopped.status.success());
+            assert!(String::from_utf8_lossy(&stopped.stderr).contains("clean shutdown"));
+            assert!(!daemon.status.success());
+            assert!(String::from_utf8_lossy(&daemon.stderr).contains("failed receipt"));
+            assert_eq!(run(target, &["inbox"])[0]["state"], "sending");
+            return;
         }
         if matches!(scenario, Scenario::Rejoin) {
             assert_eq!(methods, ["initialize", "initialized", "thread/read"]);

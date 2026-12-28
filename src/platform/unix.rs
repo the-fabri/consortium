@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     env, fs, io,
     os::unix::{fs::PermissionsExt, process::CommandExt},
@@ -63,7 +63,11 @@ pub async fn running(dir: &Path) -> Result<bool> {
 pub async fn stop(dir: &Path) -> Result<()> {
     let mut stream = UnixStream::connect(dir.join("control.sock")).await?;
     stream.write_all(b"q").await?;
-    stream.read_to_end(&mut vec![]).await?;
+    // EOF alone also happens on a crash or a failed queue write.
+    let reply = stream.read_u8().await.context(
+        "daemon did not confirm a clean shutdown. Check daemon.log and delivery history",
+    )?;
+    ensure!(reply == b'+', "unexpected daemon shutdown response");
     Ok(())
 }
 
@@ -101,7 +105,7 @@ pub async fn shutdown(dir: &Path) -> Result<Shutdown> {
 }
 
 impl Shutdown {
-    pub fn finish(self, lock: fs::File) -> Result<()> {
+    pub async fn finish(self, lock: fs::File) -> Result<()> {
         drop(self.listener);
         if let Err(e) = fs::remove_file(self.path)
             && e.kind() != io::ErrorKind::NotFound
@@ -109,7 +113,10 @@ impl Shutdown {
             bail!(e);
         }
         drop(lock);
-        drop(self.client);
+        if let Some(mut client) = self.client {
+            // A disconnected caller cannot undo a successful shutdown.
+            let _ = client.write_all(b"+").await;
+        }
         Ok(())
     }
 }
