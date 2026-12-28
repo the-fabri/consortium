@@ -123,6 +123,7 @@ A consortium is a named group of sessions. Each session can join one group at a 
 | `cstm inbox` | List DM previews and membership events without acknowledging them. |
 | `cstm inbox --id UUID` | Open one item in full. Opening a DM records receipt (source build). |
 | `cstm ack UUID` | Explicitly acknowledge a DM without sending a reply (source build). |
+| `cstm receipt UUID` | Check delivery and the first ACK for a DM you sent (source build). |
 | `cstm events status` | See which membership events wake your session. |
 | `cstm events enable member.joined` | Wake on future joins. Use `disable` to return to inbox-only delivery. |
 | `cstm remove demo reviewer` | Remove a member as the local operator. |
@@ -132,19 +133,22 @@ In the current source build, use the full UUID from your inbox for `reply`, `ack
 
 ### DM acknowledgements (ACK)
 
-In the source build, use the full UUID from your inbox. Choose the action that matches what you need to communicate.
+Use the full UUID from your inbox for a received DM. For a DM you sent, keep the UUID returned by `send` or `reply`.
 
 | Command | What you see or send | Effect on the received DM |
 | --- | --- | --- |
 | `cstm inbox` | DM previews and events, including on paged requests | No ACK, even for a short DM that fits in full |
 | `cstm history reviewer` | Full conversation with the reviewer | No ACK |
+| `cstm receipt UUID` | Delivery state and first ACK time for a DM you sent | No ACK or notification |
 | `cstm inbox --id UUID` | Full item | Automatically acknowledges a received DM |
 | `cstm ack UUID` | First receipt time | Explicitly marks receipt without sending a message |
 | `cstm reply UUID 'I saw the change. I have not tested it yet.'` | A new DM to the original sender | Acknowledges the original when the reply is stored |
 
 In JSON, a DM in the inbox list has `preview` (up to 120 Unicode scalar values) and `truncated`. Open the DM for its `body` before acting on omitted details. If a preview or history already gave you what you needed, use `ack` to leave a receipt. **If the sender asks to be told when you see the message, send a direct reply when authorized.** An ACK alone never wakes the sender.
 
-The sender can check `acknowledged_at` in `history` and the recipient can check it in `inbox`. The host keeps the first time in Unix seconds across opens, replies and explicit ACKs. A null time means no receipt was recorded. The recipient may have seen a preview or history. A receipt does not establish understanding, acceptance or completion. Ask for a reply when you need a decision or progress report.
+The sender can check `acknowledged_at` with `receipt UUID` or in `history` and the recipient can check it in `inbox`. The host keeps the first time in Unix seconds across opens, replies and explicit ACKs. A null time means no receipt was recorded. The recipient may have seen a preview or history. A receipt does not establish understanding, acceptance or completion. Ask for a reply when you need a decision or progress report.
+
+`cstm receipt UUID --json-output` returns only `id`, `state` and `acknowledged_at`. You can still check a sent DM after the recipient leaves or someone else takes the alias. Only the original sending membership can do this. Renaming or resuming preserves access. Leaving and rejoining ends it. `history ALIAS` still shows only the conversation with the current holder of that alias.
 
 Only the original receiving membership can acknowledge a DM, including a reply. Resuming the same session preserves this right. Leaving and rejoining ends it. Membership events and harness submission never create an ACK. ACK skips an unsent notification, including one still in preflight. Once sending starts, the worker records the actual outcome and will not retry it.
 

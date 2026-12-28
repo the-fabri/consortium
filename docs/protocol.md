@@ -33,7 +33,9 @@ For example, the recipient of a DM can call `{"action":"reply","id":"94aa14d9-e0
 
 `{"action":"ack","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340"}` returns the same `id` and the host's first `acknowledged_at` in Unix seconds. Only the original receiving membership can acknowledge the DM, including a reply. Renames and session restarts preserve this right. Leaving and rejoining ends it. The sender need not remain active. A wrong membership, unknown UUID or membership event fails without disclosing the item.
 
-DMs in `inbox` and `history` have a nullable `acknowledged_at`. Events and worker payloads omit it. The host keeps the first time across all three ways to acknowledge a DM.
+`{"action":"receipt","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340"}` reads a DM sent by the calling membership. Supply the UUID returned by `send` or `reply`. The result contains exactly `id`, `state` and `acknowledged_at` (Unix seconds or null). The host checks the original sender and message kind without resolving the recipient's current alias. This works after the recipient leaves. A new sender membership, a received DM, an event and an unknown UUID all fail with the same lookup error. The lookup neither changes delivery nor records an ACK. A machine client uses `call` without a notification snapshot.
+
+DMs in `inbox` and `history` have a nullable `acknowledged_at`. Events and worker payloads omit it. The host keeps the first time across all three ways to acknowledge a DM. History resolves the alias to an active membership. Neither the original conversation nor its ACKs move to another membership on alias reuse.
 
 | Participant action | DM fields | ACK effect |
 | --- | --- | --- |
@@ -42,6 +44,7 @@ DMs in `inbox` and `history` have a nullable `acknowledged_at`. Events and worke
 | `inbox` with `id` | Full `body` in a single-element array. An unavailable item returns an empty array. | Opens and acknowledges only the selected DM |
 | `reply` | Normal send result with a new UUID | Acknowledges the original in the transaction that stores the reply. A rejected reply rolls back both writes. |
 | `ack` | Original `id` and `acknowledged_at` | Explicit confirmation without a reply, e.g. after reading a preview or history |
+| `receipt` | Sent DM's `id`, `state` and `acknowledged_at` | None |
 
 Events retain their metadata, including the new alias in the `body` of a rename. A machine sync offer carries the stored item to the local queue. The worker exposes at most a preview in a DM notification. Sync and harness submission never create an ACK.
 

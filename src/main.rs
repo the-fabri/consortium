@@ -83,6 +83,15 @@ enum Command {
         #[arg(value_parser = message::parse, value_name = "UUID")]
         id: Uuid,
     },
+    /// Check the delivery state and first ACK time for a DM you sent
+    ///
+    /// Use the UUID returned by send or reply. Only the original sending
+    /// membership can check it, even after the recipient leaves. This lookup
+    /// returns no message body and never acknowledges or wakes anyone.
+    Receipt {
+        #[arg(value_parser = message::parse, value_name = "UUID")]
+        id: Uuid,
+    },
     /// List DM previews and events, or open and acknowledge a DM with --id
     ///
     /// Listing never acknowledges a DM, even if its preview fits in full.

@@ -214,15 +214,28 @@ fn conflicting_hook_prevents_partial_install() {
 #[test]
 fn mcp_binds_each_call_to_its_thread_and_excludes_admin_actions() {
     let home = tempfile::tempdir().unwrap();
-    let mut child = isolated(&home)
-        .arg("mcp")
-        .env("CODEX_THREAD_ID", "wrong")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut pipe = child.stdin.take().unwrap();
-    for (i, (sid, args)) in [
+    let call = |requests: &[(&str, Value)]| {
+        let mut child = isolated(&home)
+            .arg("mcp")
+            .env("CODEX_THREAD_ID", "wrong")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        for (i, (sid, args)) in requests.iter().enumerate() {
+            writeln!(pipe,"{}",json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"_meta":{"threadId":sid},"name":"consortium","arguments":args}})).unwrap();
+        }
+        drop(pipe);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap()["result"].clone())
+            .collect::<Vec<_>>()
+    };
+    let rows = call(&[
         ("a", json!({"action":"create","name":"demo"})),
         ("a", json!({"action":"join","name":"demo","alias":"one"})),
         ("b", json!({"action":"join","name":"demo","alias":"two"})),
@@ -231,20 +244,7 @@ fn mcp_binds_each_call_to_its_thread_and_excludes_admin_actions() {
         ("a", json!({"action":"delete","name":"demo"})),
         ("", json!({"action":"whoami"})),
         ("a", json!({"action":"whoami","session":"codex:b"})),
-    ]
-    .iter()
-    .enumerate()
-    {
-        writeln!(pipe,"{}",json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"_meta":{"threadId":sid},"name":"consortium","arguments":args}})).unwrap();
-    }
-    drop(pipe);
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let rows = String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(|s| serde_json::from_str::<Value>(s).unwrap()["result"].clone())
-        .collect::<Vec<_>>();
+    ]);
     assert_eq!(rows.len(), 8);
     let read = |i: usize| {
         serde_json::from_str::<Value>(rows[i]["content"][0]["text"].as_str().unwrap()).unwrap()
@@ -255,6 +255,17 @@ fn mcp_binds_each_call_to_its_thread_and_excludes_admin_actions() {
     assert_eq!(rows[5]["isError"], true);
     assert_eq!(rows[6]["isError"], true);
     assert_eq!(read(7)["session"], "codex:a");
+
+    let id = read(3)["id"].clone();
+    let request = json!({"action":"receipt", "id":id, "session":"codex:a"});
+    let receipts = call(&[("b", request.clone()), ("a", request)]);
+    assert_eq!(receipts[0]["isError"], true);
+    let sent: Value =
+        serde_json::from_str(receipts[1]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        sent,
+        json!({"id":id,"state":"pending","acknowledged_at":null})
+    );
 }
 
 #[test]

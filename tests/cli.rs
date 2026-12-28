@@ -50,6 +50,7 @@ fn membership_boundaries_survive_restart_and_alias_reuse() {
         &["reply", "2", "no"][..],
         &["inbox", "--id", "2"][..],
         &["ack", "2"][..],
+        &["receipt", "2"][..],
     ] {
         let rejected = cli(&dir, b, args);
         assert!(!rejected.status.success());
@@ -69,6 +70,48 @@ fn membership_boundaries_survive_restart_and_alias_reuse() {
     run(a, &["delete", "project", "--confirm"]);
     run(a, &["join", "other", "--as", "alice"]);
     assert_eq!(run(a, &["inbox"]).as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn only_the_original_sending_membership_can_check_a_receipt_after_alias_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, c) = ("codex:a", "agy:b", "codex:c");
+    let run = |sid, args: &[&str]| run(&dir, sid, args);
+    let denied = |sid, id: &str| {
+        let out = cli(&dir, sid, &["receipt", id]);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        serde_json::from_slice::<Value>(&out.stderr).unwrap()
+    };
+    run(a, &["create", "r"]);
+    run(a, &["join", "r", "--as", "sender"]);
+    run(b, &["join", "r", "--as", "reader"]);
+    let event = &run(a, &["inbox"])[0];
+    let sent = run(a, &["send", "reader", "private"]);
+    let id = sent["id"].as_str().unwrap();
+    let receipt = || run(a, &["receipt", id]);
+    assert_eq!(
+        receipt(),
+        serde_json::json!({"id":id,"state":"pending","acknowledged_at":null})
+    );
+    let hidden = denied(b, id);
+    assert_eq!(denied(b, event["id"].as_str().unwrap()), hidden);
+    assert_eq!(denied(a, &uuid::Uuid::new_v4().to_string()), hidden);
+    assert!(run(b, &["inbox"])[0]["acknowledged_at"].is_null());
+    run(b, &["rename", "renamed"]);
+    let ack = run(b, &["ack", id]);
+    run(a, &["rename", "writer"]);
+    let saved =
+        serde_json::json!({"id":id,"state":"skipped","acknowledged_at":ack["acknowledged_at"]});
+    assert_eq!(receipt(), saved);
+    run(b, &["leave"]);
+    assert_eq!(receipt(), saved);
+    run(c, &["join", "r", "--as", "reader"]);
+    assert_eq!(run(a, &["history", "reader"]), serde_json::json!([]));
+    assert_eq!(denied(c, id), hidden);
+    assert_eq!(receipt(), saved);
+    run(a, &["leave"]);
+    run(a, &["join", "r", "--as", "writer"]);
+    assert_eq!(denied(a, id), hidden);
 }
 
 #[test]

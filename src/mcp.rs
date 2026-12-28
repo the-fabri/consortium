@@ -28,8 +28,8 @@ impl Transport {
 
 fn tool(access: Access) -> Value {
     let mut actions = vec![
-        "list", "join", "whoami", "members", "inbox", "history", "send", "reply", "ack", "rename",
-        "leave",
+        "list", "join", "whoami", "members", "inbox", "history", "send", "reply", "ack", "receipt",
+        "rename", "leave",
     ];
     let intro = match access {
         Access::Codex => {
@@ -47,7 +47,7 @@ fn tool(access: Access) -> Value {
         "name":{"type":"string","description":"Consortium name"},
         "alias":{"type":"string","description":"Member alias without @"},
         "body":{"type":"string"},
-        "id":{"type":"string","format":"uuid","description":"Full UUIDv4 of a received item. For inbox, omit id to preview or supply it to open the item and automatically acknowledge a DM."},
+        "id":{"type":"string","format":"uuid","description":"Full UUIDv4. For receipt use the ID returned by send or reply. For ack, reply and inbox use a received item ID. Omit id for inbox previews."},
         "limit":{"type":"integer","minimum":1,"maximum":crate::message::PAGE_SIZE},
         "after":{"type":"string","format":"uuid"},
         "through":{"type":"string","format":"uuid"},
@@ -68,6 +68,7 @@ fn tool(access: Access) -> Value {
          inbox() lists DM previews. Check truncated. Previews and full history(alias) leave ACKs unchanged. \
          inbox(id) opens the full DM and automatically acknowledges it. A successful reply(id,body) also acknowledges the original. \
          Use ack(id) to mark receipt after a preview or history lookup. ACK keeps the first acknowledged_at, skips unsent notifications and never wakes the sender. \
+         Use receipt(id) to check a DM sent by this membership, even after the recipient leaves. It returns only id, state and acknowledged_at without changing the DM. \
          Reply for direct confirmation when authorized. A missing ACK does not prove a DM is unread. ACK implies no commitment or completion. \
          For ack_pending, reopen the DM or retry ack(id). Check history before repeating a reply. \
          A successful reply with a local warning is already saved. Keep its UUID and do not resend. \

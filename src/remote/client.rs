@@ -404,6 +404,16 @@ impl Route {
                     .context("invalid ACK")?
                     .remove("state");
             }
+            Command::Receipt { id } => {
+                ensure!(message::id(&result["id"])? == id, "mismatched receipt");
+                let state = result["state"].as_str().context("missing delivery state")?;
+                let at = result
+                    .get("acknowledged_at")
+                    .filter(|at| at.is_null() || at.is_i64())
+                    .context("invalid receipt time")?;
+                // Keep the same narrow result even if a host adds more fields.
+                result = json!({"id":id,"state":state,"acknowledged_at":at});
+            }
             _ => (),
         }
         Ok(result)

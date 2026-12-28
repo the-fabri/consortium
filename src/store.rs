@@ -202,6 +202,22 @@ pub(crate) fn skip_unsent(db: &Connection, member: i64, id: Uuid) -> Result<()> 
     Ok(())
 }
 
+// Resolve against the original sender, even after the peer leaves. Imported
+// queue copies have sender=recipient and never establish a right to query.
+fn sent_receipt(db: &Connection, sender: i64, id: Uuid) -> Result<Value> {
+    let (state, at): (String, Option<i64>) = db
+        .query_row(
+            "SELECT m.state,a.acknowledged_at FROM messages m
+         LEFT JOIN acknowledgements a USING(recipient,uuid)
+         WHERE m.uuid=? AND m.sender=? AND m.sender<>m.recipient AND m.kind='dm'",
+            params![id.to_string(), sender],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .context("no such sent DM for this membership")?;
+    Ok(json!({"id": id, "state": state, "acknowledged_at": at}))
+}
+
 fn acknowledge(db: &Connection, member: i64, id: Uuid) -> Result<Option<i64>> {
     let at = db
         .query_row(
@@ -348,6 +364,7 @@ pub(crate) fn execute_in(
                         let at = acknowledge(db, me.id, id)?.context("no such received DM for this membership")?;
                         json!({"id":id,"acknowledged_at":at})
                     }
+                    Receipt { id } => sent_receipt(db, me.id, id)?,
                     Inbox { id: Some(id), page } => {
                         // Missing items and events have no ACK. Select after the
                         // write so the returned state and first time agree.

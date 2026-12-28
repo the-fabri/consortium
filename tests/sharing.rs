@@ -358,6 +358,36 @@ fn final_receipts_survive_leave_or_disconnect_without_an_extra_poll() {
 }
 
 #[test]
+fn remote_receipts_follow_the_sender_across_peer_departure_but_never_rejoin() {
+    let (h, c, _server) = pair();
+    let sid = "agy:one";
+    let sent = c.ok(sid, &["send", "alice", "question"]);
+    let id = sent["id"].as_str().unwrap();
+    assert_eq!(
+        c.ok(sid, &["receipt", id]),
+        json!({"id":id,"state":"pending","acknowledged_at":null})
+    );
+    h.reject(sid, &["receipt", id]);
+    let reply = h.ok(sid, &["reply", id, "answer"]);
+    let reply_id = reply["id"].as_str().unwrap();
+    c.ok(sid, &["sync", "remote"]);
+    c.reject(sid, &["receipt", reply_id]);
+    assert!(h.ok(sid, &["receipt", reply_id])["acknowledged_at"].is_null());
+    let at = h.ok(sid, &["history", "bob"])[0]["acknowledged_at"].clone();
+    assert!(at.is_i64());
+    h.ok(sid, &["leave"]);
+    let expected = json!({"id":id,"state":"skipped","acknowledged_at":at});
+    assert_eq!(c.ok(sid, &["receipt", id]), expected);
+    h.ok(sid, &["join", "work", "--as", "alice"]);
+    h.reject(sid, &["receipt", reply_id]);
+    assert_eq!(c.ok(sid, &["history", "alice"]), json!([]));
+    assert_eq!(c.ok(sid, &["receipt", id]), expected);
+    c.ok(sid, &["leave"]);
+    c.ok(sid, &["join", "remote", "--as", "bob"]);
+    c.reject(sid, &["receipt", id]);
+}
+
+#[test]
 fn sync_can_report_an_expired_attempt_and_fetch_the_next_dm_without_a_worker() {
     let (h, c, _server) = pair();
     let sid = "agy:one";

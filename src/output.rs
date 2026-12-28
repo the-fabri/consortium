@@ -325,6 +325,21 @@ fn timestamp(v: &Value) -> String {
     )
 }
 
+fn delivery_state(value: &Value, s: &Style) -> String {
+    match value.as_str() {
+        Some("submitted") => s.ok("✓ Submitted"),
+        Some("pending") => s.warn("○ Pending"),
+        Some("sending") => s.accent("↗ Sending"),
+        Some("unknown") => s.warn("? Delivery unknown"),
+        Some("skipped") => s.muted("Notification skipped"),
+        Some("rejected") => s.warn("Notification not accepted"),
+        Some("manual") => s.muted("Manual inbox"),
+        Some("quiet") => s.muted("Inbox only"),
+        Some("cancelled") => s.muted("× Cancelled"),
+        _ => s.muted(&text(value)),
+    }
+}
+
 fn messages(v: &Value, s: &Style, heading: &str) -> String {
     let rows = items(v.get("items").unwrap_or(v));
     if rows.is_empty() {
@@ -343,18 +358,7 @@ fn messages(v: &Value, s: &Style, heading: &str) -> String {
             Some("member.renamed") => format!("@{source} renamed to @{}", text(&row["body"])),
             _ => format!("@{source} → @{}", text(&row["to"])),
         };
-        let state = match row["state"].as_str() {
-            Some("submitted") => s.ok("✓ Submitted"),
-            Some("pending") => s.warn("○ Pending"),
-            Some("sending") => s.accent("↗ Sending"),
-            Some("unknown") => s.warn("? Delivery unknown"),
-            Some("skipped") => s.muted("Notification skipped"),
-            Some("rejected") => s.warn("Notification not accepted"),
-            Some("manual") => s.muted("Manual inbox"),
-            Some("quiet") => s.muted("Inbox only"),
-            Some("cancelled") => s.muted("× Cancelled"),
-            _ => s.muted(&text(&row["state"])),
-        };
+        let state = delivery_state(&row["state"], s);
         let reply = row["reply_to"]
             .as_str()
             .map(|id| format!("  ↳ #{}", clean(id)))
@@ -447,6 +451,18 @@ pub fn render(command: &Command, v: &Value) -> String {
             text(&v["id"]),
             timestamp(&v["acknowledged_at"])
         ),
+        Receipt { .. } => {
+            let ack = if v["acknowledged_at"].is_i64() {
+                s.ok(&format!("ACK {}", timestamp(&v["acknowledged_at"])))
+            } else {
+                s.muted("No ACK recorded")
+            };
+            format!(
+                "  {}  ·  {}  ·  {ack}",
+                s.accent(&format!("#{}", text(&v["id"]))),
+                delivery_state(&v["state"], &s)
+            )
+        }
         Remove { name, .. } => format!("{ok} Removed @{} from {}", text(&v["left"]), clean(name)),
         Rename { .. } => format!("{ok} Renamed to @{}", text(&v["alias"])),
         Whoami => format!(

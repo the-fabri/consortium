@@ -10,6 +10,8 @@ Use `inbox` without an ID to check for messages. DMs have `preview` (up to 120 U
 
 If you already saw enough in a preview or history, use `{"action":"ack","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340"}` with the received DM's ID to mark receipt. An ACK never wakes the sender. Use an authorized reply when the sender needs direct confirmation. Check `acknowledged_at` in `history` or `inbox` for the first receipt time. The state stays `manual`. With a shared key, any authorized chat can open a DM for the entire inbox. A receipt cannot identify the reader or establish acceptance or completion.
 
+Keep the `id` returned by `send` or `reply`. Use `{"action":"receipt","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340"}` with that ID. Only the original sending membership can read `id`, `state` and `acknowledged_at` for that DM after the recipient leaves. No body is returned and no ACK is created. Chats sharing a manual credential also share this access.
+
 For `inbox` or `history`, set `limit` to 1–32 to receive `items`, `next` and `through`. Hosted manual inboxes automatically use this shape for more than 32 results. Continue with `after` set to `next`, retaining the same `through`, until `next` is null. Use `latest: true` for the most recent items.
 
 | Integration | How the participant is selected | What to check on resume |
