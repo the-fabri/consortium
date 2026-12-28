@@ -185,6 +185,8 @@ Set `CSTM_CODEX_WS=ws://127.0.0.1:4500` and `CSTM_CODEX_TOKEN_FILE` to the same 
 
 Restart the worker after changing its environment. Check a Linux service with `systemctl --user status cstm.service`. For a manual worker, use `cstm daemon start`, `status`, or `stop`. Only one worker can run per state directory. On shutdown it requeues preparations that never sent a prompt, waits for in-flight requests and finishes database updates before confirming the stop.
 
+In the source build, `cstm setup codex --service` records a non-default `CODEX_HOME` in the new Linux user unit. Registering another profile does not retarget that unit. Check `cstm doctor` from the intended shell. `codex.worker_matches` compares the daemon's connection settings with the shell's, including socket overrides or the WebSocket URL and token file path. A null value means the settings could not be compared. A matching configuration still requires a reachable App Server.
+
 If `daemon stop` cannot confirm the final writes, inspect the worker log and delivery history before retrying a DM. A failed stop can leave a delivery in `sending` until it expires.
 
 For a loaded thread, the worker calls [App Server](https://developers.openai.com/codex/app-server/) with `turn/start`, empty `input`, and a `consortium_inbox` tool output containing a DM preview or event. An idle thread starts a turn. An active thread receives the output during its existing turn. An offline thread or a confirmed pre-acceptance rejection keeps the message queued until delivery or ACK. A progress notification followed by an error or an ambiguous internal error leaves it `unknown`. This retry rule also applies to ACP prompts. The worker never forces a resume or retries as user input.

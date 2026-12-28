@@ -21,6 +21,49 @@ fn isolate(c: &mut Command, home: &tempfile::TempDir) {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn doctor_compares_the_running_daemon_with_the_selected_codex_profile() {
+    use std::time::Duration;
+    let home = tempfile::tempdir().unwrap();
+    let command = |profile: &str| {
+        let mut command = isolated(&home);
+        command
+            .env("PATH", home.path())
+            .env("CODEX_HOME", home.path().join(profile))
+            .env_remove("CSTM_CODEX_SOCKET")
+            .env_remove("CSTM_CODEX_WS")
+            .arg("--json-output");
+        command
+    };
+    let read = |profile: &str, args: &[&str]| {
+        let out = command(profile).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let mut worker = tokio::process::Command::from(command("first"))
+        .args(["daemon", "run"])
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while read("first", &["daemon", "status"])["running"] != true {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            read("second", &["doctor"])["codex"]["worker_matches"],
+            false
+        );
+        assert_eq!(read("first", &["doctor"])["codex"]["worker_matches"], true);
+        read("first", &["daemon", "stop"]);
+        assert!(worker.wait().await.unwrap().success());
+        assert!(read("first", &["doctor"])["codex"]["worker_matches"].is_null());
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
 #[test]
 fn codex_uninstall_checks_the_profile_before_comparing_identical_settings() {
     use std::os::unix::fs::{PermissionsExt, symlink};

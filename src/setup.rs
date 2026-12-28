@@ -149,14 +149,6 @@ fn save(path: &Path, state: &Value) -> Result<()> {
         &serde_json::to_string_pretty(state)?,
     )
 }
-fn codex_dir() -> Result<PathBuf> {
-    let dir = match env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
-        Some(v) => PathBuf::from(v),
-        None => platform::user_home()?.join(".codex"),
-    };
-    Ok(dir)
-}
-
 fn profile_key(dir: &Path) -> Result<String> {
     dir.canonicalize()?
         .into_os_string()
@@ -258,7 +250,7 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
     );
     let mut add_mcp = None;
     if codex {
-        let dir = codex_dir()?;
+        let dir = codex::profile()?;
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -362,7 +354,7 @@ pub fn uninstall() -> Result<Value> {
         let profiles = profiles
             .as_object_mut()
             .context("invalid Codex setup record")?;
-        let current = profile_key(&codex_dir()?).ok();
+        let current = profile_key(&codex::profile()?).ok();
         if profiles.keys().any(|key| Some(key) != current.as_ref()) {
             notes.push("Kept Codex registrations for other profiles. Run cstm uninstall with their original CODEX_HOME to remove them.");
         }
@@ -485,6 +477,10 @@ pub async fn doctor() -> Result<Value> {
         Err(e) => Some(e.to_string()),
     };
     let socket_error = codex::probe().await.err().map(|e| e.to_string());
+    let worker_matches = daemon_error
+        .is_none()
+        .then(|| crate::daemon::matches_codex(&dir))
+        .flatten();
     let db = rusqlite::Connection::open_with_flags(
         dir.join("state.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -515,7 +511,7 @@ pub async fn doctor() -> Result<Value> {
         "database_readable":db,"state_private":platform::private(&dir).unwrap_or(false),
         "skill":read(&p.skill)?.as_deref()==Some(SKILL),
         "daemon_reachable":daemon_error.is_none(),"daemon_error":daemon_error,"systemd":service,
-        "codex":{"version":version("codex"),"mcp":mcp(&codex_dir()?).ok().flatten().is_some_and(|v|matches_mcp(&v,&p.exe)),"socket_reachable":socket_error.is_none(),"socket_error":socket_error},
+        "codex":{"version":version("codex"),"mcp":mcp(&codex::profile()?).ok().flatten().is_some_and(|v|matches_mcp(&v,&p.exe)),"socket_reachable":socket_error.is_none(),"socket_error":socket_error,"worker_matches":worker_matches},
         "agy":{"version":version("agy"),"hooks":hooks}
     }))
 }

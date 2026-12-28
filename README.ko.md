@@ -195,6 +195,8 @@ Windows에서는 실험 단계인 [WebSocket 연결](https://developers.openai.c
 3. 전달 데몬과 `doctor`를 실행하는 환경에 `CSTM_CODEX_WS=ws://127.0.0.1:4500`과 `CSTM_CODEX_TOKEN_FILE`을 설정합니다. 후자에는 위 토큰 파일의 절대 경로를 지정합니다. `CSTM_CODEX_SOCKET`은 설정하지 마세요. 숫자로 표기한 루프백 주소만 허용합니다.
 4. 환경 변수를 변경하면 전달 데몬을 재시작합니다. 연결할 때마다 토큰을 전송하므로 다른 프로세스가 포트를 차지하지 않도록 App Server를 종료하기 전에 전달 데몬부터 중지하세요.
 
+현재 소스 빌드에서 `cstm setup codex --service`는 기본값과 다른 `CODEX_HOME`을 새 Linux 사용자 서비스에 기록합니다. 다른 프로필을 등록해도 기존 서비스의 대상은 바뀌지 않습니다. 사용할 셸에서 `cstm doctor`를 실행하세요. `codex.worker_matches`는 데몬과 현재 셸의 프로필이나 직접 지정한 소켓 경로, WebSocket 주소와 토큰 파일 경로를 비교합니다. 값이 `null`이면 설정을 비교할 수 없다는 뜻입니다. 설정이 일치할 때도 App Server에 접속할 수 있는지 확인하세요.
+
 `daemon stop`이 마지막 저장을 확인하지 못했다면 DM을 다시 보내기 전에 데몬 로그와 전달 기록을 확인하세요. 결과를 저장하지 못한 전송 건은 처리 기한이 지날 때까지 `sending`으로 남을 수 있습니다.
 
 데몬은 [App Server](https://developers.openai.com/codex/app-server/)에서 대상 thread를 조회합니다. `turn/start`에 빈 `input`과 `toolOutput`을 지정해 DM 미리보기나 이벤트를 `consortium_inbox` 도구 결과로 전달합니다. 대기 중에는 새 턴이 시작되고 작업 중에는 기존 턴에 결과가 추가됩니다. ACK가 없는 DM은 하네스가 접수하지 않았다는 사실이 확실할 때만 대기열로 되돌립니다. 진행 알림 이후의 오류나 접수 여부가 불분명한 내부 오류는 `unknown`으로 처리합니다. ACP에도 같은 재시도 기준을 적용합니다. 사용자 입력으로 재전송하지 않습니다. 로드되지 않은 세션은 강제로 재개하지 않습니다. 연결되지 않은 하네스에는 메시지가 대기합니다. 하네스가 접수한 뒤 모델이 실제 내용을 언제 반영할지는 달라질 수 있습니다.

@@ -21,6 +21,43 @@ trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
 type Socket = WebSocketStream<Box<dyn Transport>>;
 
+pub(crate) fn profile() -> Result<PathBuf> {
+    match env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => Ok(crate::platform::user_home()?.join(".codex")),
+    }
+}
+
+// Compare the daemon's connection settings with the invoking shell, even
+// when their service managers/parents have different environments. Never
+// read the bearer token for this check.
+pub(crate) fn connection_key() -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut key = Sha256::new();
+    if let Some(ws) = env::var_os("CSTM_CODEX_WS") {
+        if env::var_os("CSTM_CODEX_SOCKET").is_some() {
+            return None;
+        }
+        key.update(b"ws\0");
+        key.update(ws.as_encoded_bytes());
+        key.update([0]);
+        key.update(env::var_os("CSTM_CODEX_TOKEN_FILE")?.as_encoded_bytes());
+    } else if let Some(socket) = env::var_os("CSTM_CODEX_SOCKET") {
+        key.update(b"socket\0");
+        key.update(socket.as_encoded_bytes());
+    } else {
+        let path = profile().ok()?;
+        key.update(b"profile\0");
+        key.update(
+            path.canonicalize()
+                .unwrap_or(path)
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+    }
+    Some(key.finalize().into())
+}
+
 #[cfg(unix)]
 fn socket() -> Result<PathBuf> {
     use std::os::unix::fs::FileTypeExt;
@@ -29,10 +66,7 @@ fn socket() -> Result<PathBuf> {
         ensure!(path.is_absolute(), "CSTM_CODEX_SOCKET must be absolute");
         return Ok(path);
     }
-    let dir = match env::var_os("CODEX_HOME") {
-        Some(dir) => PathBuf::from(dir),
-        None => crate::platform::user_home()?.join(".codex"),
-    };
+    let dir = profile()?;
     let control = dir.join("app-server-control/app-server-control.sock");
     if control.metadata().is_ok_and(|m| m.file_type().is_socket()) {
         return Ok(control);

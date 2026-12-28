@@ -170,6 +170,19 @@ fn doctor(v: &Value, s: &Style) -> String {
         r.check("CLI", false, "Unavailable");
     }
     r.installed("MCP", &codex["mcp"]);
+    if v["daemon_reachable"] == true {
+        r.check(
+            "Daemon target",
+            codex["worker_matches"] == true,
+            match codex["worker_matches"].as_bool() {
+                Some(true) => "Matches this shell",
+                Some(false) => {
+                    "Different Codex connection. Check the daemon environment and restart it."
+                }
+                None => "Could not verify the daemon's Codex connection settings",
+            },
+        );
+    }
     r.connection(
         "App Server",
         &codex["socket_reachable"],

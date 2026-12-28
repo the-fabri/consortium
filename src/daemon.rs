@@ -9,6 +9,11 @@ use std::{
 };
 use tokio::time::{interval, sleep};
 
+pub(crate) fn matches_codex(dir: &std::path::Path) -> Option<bool> {
+    let key: [u8; 32] = fs::read(dir.join("daemon.target")).ok()?.try_into().ok()?;
+    Some(key == codex::connection_key()?)
+}
+
 async fn deliver(
     preparation: store::Preparation,
     mut stopping: tokio::sync::watch::Receiver<bool>,
@@ -78,6 +83,10 @@ pub async fn manage(action: Service) -> Result<Value> {
                 .open(dir.join("daemon.lock"))?;
             lock.try_lock().context("daemon already running")?;
             let mut db = store::open()?;
+            fs::write(
+                dir.join("daemon.target"),
+                codex::connection_key().as_slice().as_flattened(),
+            )?;
             let mut timer = interval(Duration::from_millis(500));
             let mut jobs = tokio::task::JoinSet::new();
             let mut sync_timer = interval(Duration::from_secs(2));
