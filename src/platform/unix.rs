@@ -1,9 +1,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env, fs, io,
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitCode},
     time::Duration,
 };
 use tokio::{
@@ -42,19 +45,37 @@ pub fn private(dir: &Path) -> Result<bool> {
 }
 
 pub fn detach(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    cmd.env_remove(super::managed::EXECUTABLE);
     cmd.process_group(0);
 }
 
-pub async fn running(dir: &Path) -> Result<bool> {
+pub fn executable_id(path: &Path) -> Result<String> {
+    let file = fs::metadata(path)?;
+    ensure!(file.is_file(), "expected a regular executable");
+    Ok(format!("{}:{}", file.dev(), file.ino()))
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_binary(pid: u32) -> Result<String> {
+    executable_id(Path::new(&format!("/proc/{pid}/exe")))
+}
+
+pub async fn daemon_peer(dir: &Path) -> Result<Option<super::DaemonPeer>> {
     match UnixStream::connect(dir.join("control.sock")).await {
-        Ok(_) => Ok(true),
+        Ok(stream) => Ok(Some(super::DaemonPeer {
+            pid: stream
+                .peer_cred()?
+                .pid()
+                .and_then(|pid| u32::try_from(pid).ok()),
+        })),
         Err(e)
             if matches!(
                 e.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
-            Ok(false)
+            Ok(None)
         }
         Err(e) => Err(e.into()),
     }
@@ -75,6 +96,7 @@ pub struct Shutdown {
     listener: UnixListener,
     path: PathBuf,
     client: Option<UnixStream>,
+    exit: ExitCode,
 }
 
 pub async fn shutdown(dir: &Path) -> Result<Shutdown> {
@@ -84,28 +106,36 @@ pub async fn shutdown(dir: &Path) -> Result<Shutdown> {
     }
     let listener = UnixListener::bind(&path)?;
     let mut term = signal(SignalKind::terminate())?;
+    #[cfg(target_os = "linux")]
+    let replacement = super::managed::replacement();
+    #[cfg(not(target_os = "linux"))]
+    let replacement = std::future::pending::<ExitCode>();
+    tokio::pin!(replacement);
     // Keep the stop connection open until the socket is gone.
-    let client = loop {
+    let (client, exit) = loop {
         tokio::select! {
-            _ = term.recv() => break None,
-            _ = tokio::signal::ctrl_c() => break None,
+            biased;
+            _ = term.recv() => break (None, ExitCode::SUCCESS),
+            _ = tokio::signal::ctrl_c() => break (None, ExitCode::SUCCESS),
             conn = listener.accept() => {
                 let (mut stream, _) = conn?;
                 if matches!(timeout(Duration::from_secs(1), stream.read_u8()).await, Ok(Ok(b'q'))) {
-                    break Some(stream);
+                    break (Some(stream), ExitCode::SUCCESS);
                 }
             }
+            code = &mut replacement => break (None, code),
         }
     };
     Ok(Shutdown {
         listener,
         path,
         client,
+        exit,
     })
 }
 
 impl Shutdown {
-    pub async fn finish(self, lock: fs::File) -> Result<()> {
+    pub async fn finish(self, lock: fs::File) -> Result<ExitCode> {
         drop(self.listener);
         if let Err(e) = fs::remove_file(self.path)
             && e.kind() != io::ErrorKind::NotFound
@@ -117,6 +147,6 @@ impl Shutdown {
             // A disconnected caller cannot undo a successful shutdown.
             let _ = client.write_all(b"+").await;
         }
-        Ok(())
+        Ok(self.exit)
     }
 }

@@ -1,4 +1,6 @@
 //! Per-user storage and local worker control. No harness-specific delivery here.
+#[cfg(target_os = "linux")]
+pub mod managed;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -9,7 +11,28 @@ mod windows;
 pub use windows::*;
 
 use anyhow::{Context, Result, ensure};
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+/// A live control endpoint. On Unix the kernel identifies its owner, even
+/// when the worker predates our version record.
+pub struct DaemonPeer {
+    pub pid: Option<u32>,
+}
+
+pub async fn running(dir: &Path) -> Result<bool> {
+    Ok(daemon_peer(dir).await?.is_some())
+}
+
+pub fn current_binary() -> Result<String> {
+    #[cfg(target_os = "linux")]
+    let exe = Path::new("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let exe = &env::current_exe()?;
+    executable_id(exe)
+}
 
 pub fn user_home() -> Result<PathBuf> {
     let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };

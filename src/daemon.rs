@@ -1,18 +1,14 @@
+mod identity;
 use crate::{Service, codex, home, platform, store};
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
+pub(crate) use identity::inspect;
 use std::{
     collections::HashSet,
     env, fs,
-    process::{Command, Stdio},
+    process::{Command, ExitCode, Stdio},
     time::Duration,
 };
 use tokio::time::{interval, sleep};
-
-pub(crate) fn matches_codex(dir: &std::path::Path) -> Option<bool> {
-    let key: [u8; 32] = fs::read(dir.join("daemon.target")).ok()?.try_into().ok()?;
-    Some(key == codex::connection_key()?)
-}
 
 async fn deliver(
     preparation: store::Preparation,
@@ -35,17 +31,17 @@ async fn deliver(
     Ok(())
 }
 
-pub async fn manage(action: Service) -> Result<Value> {
+pub async fn manage(action: Service) -> Result<(bool, ExitCode)> {
     let dir = home()?;
     let running = platform::running(&dir)
         .await
         .context("cannot inspect daemon from this environment")?;
     match action {
-        Service::Status => Ok(json!({"running":running})),
+        Service::Status => Ok((running, ExitCode::SUCCESS)),
         Service::Stop => {
             ensure!(running, "daemon is not running");
             platform::stop(&dir).await?;
-            Ok(json!({"running":false}))
+            Ok((false, ExitCode::SUCCESS))
         }
         Service::Start => {
             if !running {
@@ -65,14 +61,14 @@ pub async fn manage(action: Service) -> Result<Value> {
                     .spawn()?;
                 for _ in 0..60 {
                     if platform::running(&dir).await? {
-                        return Ok(json!({"running":true}));
+                        return Ok((true, ExitCode::SUCCESS));
                     }
                     ensure!(child.try_wait()?.is_none(), "daemon failed, see daemon.log");
                     sleep(Duration::from_millis(50)).await;
                 }
                 bail!("daemon startup timed out");
             }
-            Ok(json!({"running":true}))
+            Ok((true, ExitCode::SUCCESS))
         }
         Service::Run => {
             let lock = fs::File::options()
@@ -83,10 +79,7 @@ pub async fn manage(action: Service) -> Result<Value> {
                 .open(dir.join("daemon.lock"))?;
             lock.try_lock().context("daemon already running")?;
             let mut db = store::open()?;
-            fs::write(
-                dir.join("daemon.target"),
-                codex::connection_key().as_slice().as_flattened(),
-            )?;
+            identity::publish(&dir)?;
             let mut timer = interval(Duration::from_millis(500));
             let mut jobs = tokio::task::JoinSet::new();
             let mut sync_timer = interval(Duration::from_secs(2));
@@ -143,8 +136,7 @@ pub async fn manage(action: Service) -> Result<Value> {
             }
             let control = control?;
             drained?;
-            control.finish(lock).await?;
-            Ok(json!({"running":false}))
+            Ok((false, control.finish(lock).await?))
         }
     }
 }

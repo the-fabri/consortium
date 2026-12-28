@@ -35,6 +35,9 @@ class Cstm < Formula
   def caveats
     <<~EOS
       Run cstm setup codex, cstm setup agy, or cstm setup claude for each client you use.
+      On Linux, use --service with setup to enable automatic worker updates.
+      If cstm doctor reports an older service, repeat your setup command with --service.
+      Restart manual workers yourself. Reopen client sessions to refresh MCP.
       Check your installation with cstm doctor.
       Run cstm uninstall before removing the formula.
     EOS

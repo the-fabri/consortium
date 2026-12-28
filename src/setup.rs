@@ -204,7 +204,7 @@ fn managed() -> Result<(fs::File, PathBuf, Value)> {
     Ok((lock, path, state))
 }
 
-pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
+pub async fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
     ensure!(
         !service || cfg!(target_os = "linux"),
         "--service requires Linux with user systemd. Omit it and use cstm daemon start."
@@ -293,9 +293,11 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
         }
     }
     #[cfg(target_os = "linux")]
-    if service {
-        systemd::check(&paths, &state)?;
-    }
+    let service_plan = if service {
+        Some(systemd::plan(&paths, &state).await?)
+    } else {
+        None
+    };
     if skill.as_deref() != Some(SKILL) {
         write(&paths.skill, skill.as_deref(), SKILL)?;
         state["skill"] = json!(SKILL);
@@ -324,8 +326,8 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
         paths.save_file(&manifest, &mut state, "hooks")?;
     }
     #[cfg(target_os = "linux")]
-    if service {
-        systemd::enable(&paths, &manifest, &mut state)?;
+    if let Some(plan) = service_plan {
+        plan.enable(&paths, &manifest, &mut state).await?;
     }
     // Only an explicit, validated setup in the original profile may bind
     // pathless records from an older installer. Never adopt unrecorded files.
@@ -470,17 +472,14 @@ pub fn uninstall() -> Result<Value> {
 pub async fn doctor() -> Result<Value> {
     let p = Paths::get()?;
     let dir = state_path()?;
-    let daemon_error = match timeout(Duration::from_secs(2), platform::running(&dir)).await {
-        Ok(Ok(true)) => None,
-        Ok(Ok(false)) => Some("daemon is not running".to_owned()),
-        Ok(Err(e)) => Some(e.to_string()),
-        Err(e) => Some(e.to_string()),
-    };
+    let (worker, daemon_error) =
+        match timeout(Duration::from_secs(2), crate::daemon::inspect(&dir)).await {
+            Ok(Ok(Some(worker))) => (worker, None),
+            Ok(Ok(None)) => (Default::default(), Some("daemon is not running".to_owned())),
+            Ok(Err(e)) => (Default::default(), Some(e.to_string())),
+            Err(e) => (Default::default(), Some(e.to_string())),
+        };
     let socket_error = codex::probe().await.err().map(|e| e.to_string());
-    let worker_matches = daemon_error
-        .is_none()
-        .then(|| crate::daemon::matches_codex(&dir))
-        .flatten();
     let db = rusqlite::Connection::open_with_flags(
         dir.join("state.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -500,7 +499,7 @@ pub async fn doctor() -> Result<Value> {
             .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
     };
     #[cfg(target_os = "linux")]
-    let service = systemd::status();
+    let service = systemd::status(&p, &dir, worker.pid);
     #[cfg(not(target_os = "linux"))]
     let service = json!({"active":null,"enabled":null});
     let mut claude = claude::inspect(&p);
@@ -511,7 +510,8 @@ pub async fn doctor() -> Result<Value> {
         "database_readable":db,"state_private":platform::private(&dir).unwrap_or(false),
         "skill":read(&p.skill)?.as_deref()==Some(SKILL),
         "daemon_reachable":daemon_error.is_none(),"daemon_error":daemon_error,"systemd":service,
-        "codex":{"version":version("codex"),"mcp":mcp(&codex::profile()?).ok().flatten().is_some_and(|v|matches_mcp(&v,&p.exe)),"socket_reachable":socket_error.is_none(),"socket_error":socket_error,"worker_matches":worker_matches},
+        "daemon_version":worker.version,"daemon_binary_matches":worker.binary_matches,"daemon_auto_update":worker.auto_update,
+        "codex":{"version":version("codex"),"mcp":mcp(&codex::profile()?).ok().flatten().is_some_and(|v|matches_mcp(&v,&p.exe)),"socket_reachable":socket_error.is_none(),"socket_error":socket_error,"worker_matches":worker.target_matches},
         "agy":{"version":version("agy"),"hooks":hooks}
     }))
 }

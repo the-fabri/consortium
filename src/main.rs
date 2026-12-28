@@ -191,7 +191,7 @@ enum Command {
     /// Install skill and integrations for the specified harness or all
     Setup {
         harness: Option<Harness>,
-        /// Enable and start the Linux systemd user service
+        /// Enable and start the Linux systemd user service with automatic worker updates
         #[arg(long)]
         service: bool,
     },
@@ -297,8 +297,15 @@ async fn main() -> std::process::ExitCode {
         };
     }
     let json = cli.json_output;
-    match run(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
+    let result = match cli.command {
+        Command::Daemon { action } => daemon::manage(action).await.and_then(|(running, exit)| {
+            print_result(&cli.command, json, json!({"running": running}))?;
+            Ok(exit)
+        }),
+        _ => run(cli).await.map(|()| ExitCode::SUCCESS),
+    };
+    match result {
+        Ok(exit) => exit,
         Err(e) => {
             let message = format!("{e:#}");
             if json {
@@ -313,7 +320,6 @@ async fn main() -> std::process::ExitCode {
 
 async fn run(cli: Cli) -> Result<()> {
     let result = match cli.command.clone() {
-        Command::Daemon { action } => daemon::manage(action).await?,
         Command::Install => install()?,
         Command::Mcp { bind, credential } => return mcp::serve(bind, credential),
         Command::Serve { listen } => return remote::serve(listen, cli.json_output).await,
@@ -328,7 +334,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => remote::connect(&name, &server, &invite)?,
         Command::Disconnect { name, forget } => remote::disconnect(&name, forget)?,
         Command::Sync { name } => remote::sync(&name)?,
-        Command::Setup { harness, service } => setup::apply(harness, service)?,
+        Command::Setup { harness, service } => setup::apply(harness, service).await?,
         Command::Doctor => setup::doctor().await?,
         Command::Uninstall => setup::uninstall()?,
         Command::Adapter {

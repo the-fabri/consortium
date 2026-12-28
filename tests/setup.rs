@@ -54,10 +54,32 @@ async fn doctor_compares_the_running_daemon_with_the_selected_codex_profile() {
             read("second", &["doctor"])["codex"]["worker_matches"],
             false
         );
-        assert_eq!(read("first", &["doctor"])["codex"]["worker_matches"], true);
+        let report = read("first", &["doctor"]);
+        assert_eq!(report["codex"]["worker_matches"], true);
+        assert_eq!(report["daemon_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(report["daemon_binary_matches"], true);
+        assert_eq!(report["daemon_auto_update"], false);
+        let path = home.path().join(".local/state/cstm/daemon.target");
+        let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        // A v0.3.0 daemon reports the connection key but no version.
+        let key: [u8; 32] = serde_json::from_value(record["codex"].clone()).unwrap();
+        fs::write(&path, key).unwrap();
+        let legacy = read("first", &["doctor"]);
+        assert_eq!(legacy["codex"]["worker_matches"], true);
+        assert!(legacy["daemon_version"].is_null());
+        // A stale sidecar must not identify a different socket owner.
+        let mut stale = record;
+        stale["pid"] = json!(std::process::id());
+        fs::write(&path, stale.to_string()).unwrap();
+        let report = read("first", &["doctor"]);
+        assert!(report["daemon_version"].is_null());
+        assert!(report["codex"]["worker_matches"].is_null());
         read("first", &["daemon", "stop"]);
         assert!(worker.wait().await.unwrap().success());
-        assert!(read("first", &["doctor"])["codex"]["worker_matches"].is_null());
+        let stopped = read("first", &["doctor"]);
+        assert!(stopped["codex"]["worker_matches"].is_null());
+        assert!(stopped["daemon_version"].is_null());
+        assert!(stopped["daemon_binary_matches"].is_null());
     })
     .await
     .unwrap();

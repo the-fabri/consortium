@@ -124,6 +124,32 @@ fn doctor(v: &Value, s: &Style) -> String {
     r.section("Local", &Value::Null);
     r.connection("Daemon", &v["daemon_reachable"], &v["daemon_error"]);
     let unit = &v["systemd"];
+    let current = v["daemon_binary_matches"] == true && v["daemon_version"] == v["version"];
+    let needs_setup = unit["managed_worker"] == true && v["daemon_auto_update"] != true;
+    if v["daemon_reachable"] == true {
+        let version = v["daemon_version"]
+            .as_str()
+            .map(|version| format!("v{}", clean(version)))
+            .unwrap_or_else(|| "Version unavailable".into());
+        let details = if current && needs_setup {
+            "service needs setup for automatic updates"
+        } else if current && v["daemon_auto_update"] == true {
+            "automatic updates enabled"
+        } else if current {
+            "matches CLI"
+        } else if v["daemon_binary_matches"] == false {
+            "different executable from CLI"
+        } else if v["daemon_version"].is_string() && v["daemon_version"] != v["version"] {
+            "different version from CLI"
+        } else {
+            "could not verify executable"
+        };
+        r.check(
+            "Daemon binary",
+            current && !needs_setup,
+            &format!("{version} · {details}"),
+        );
+    }
     #[cfg(target_os = "linux")]
     if unit["active"].is_null() && unit["enabled"].is_null() {
         r.lines.push(format!(
@@ -229,6 +255,17 @@ fn doctor(v: &Value, s: &Style) -> String {
                 "Inspect the service with systemctl --user status cstm.service."
             } else {
                 "Start the local worker with cstm daemon start."
+            };
+            lines.push(format!("  {hint}"));
+        } else if !current || needs_setup {
+            let hint = if v["daemon_auto_update"] == true && unit["managed_worker"] == true {
+                "Allow the service to finish active deliveries and restart, then run cstm doctor again."
+            } else if needs_setup {
+                "Run your original cstm setup command with --service once to enable automatic updates."
+            } else if unit["active"] == "active" || v["daemon_auto_update"] == true {
+                "Inspect the running service with systemctl --user status cstm.service."
+            } else {
+                "For a manual worker, run cstm daemon stop followed by cstm daemon start."
             };
             lines.push(format!("  {hint}"));
         }
@@ -508,7 +545,10 @@ pub fn render(command: &Command, v: &Value) -> String {
                 ("codex_mcp", "Codex MCP configured"),
                 ("agy_hooks", "Antigravity hooks configured"),
                 ("claude_hooks", "Claude Code skill and hooks configured"),
-                ("service_requested", "User service enabled and running"),
+                (
+                    "service_requested",
+                    "User service running with automatic updates",
+                ),
             ] {
                 if v[key] == true {
                     lines.push(format!("{ok} {label}"));

@@ -16,7 +16,13 @@ use tokio_tungstenite::{
 
 #[tokio::test]
 async fn local_worker_checks_identity_and_sends_authenticated_tool_output() {
-    deliver(Scenario::Accepted).await;
+    deliver(Scenario::Accepted { upgrade: false }).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn managed_upgrade_finishes_the_in_flight_send_before_requesting_a_restart() {
+    deliver(Scenario::Accepted { upgrade: true }).await;
 }
 
 #[tokio::test]
@@ -37,7 +43,7 @@ async fn leaving_during_thread_read_prevents_a_turn_in_the_next_consortium() {
 }
 
 enum Scenario {
-    Accepted,
+    Accepted { upgrade: bool },
     FailedDrain,
     Error(i32, bool, &'static str),
     Rejoin,
@@ -49,8 +55,8 @@ async fn deliver(scenario: Scenario) {
     let url = format!("ws://{}", server.local_addr().unwrap());
     let token = home.path().join("capability");
     fs::write(&token, "fixture-token\n").unwrap();
-    let command = |session: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cstm"));
+    let installed = home.path().join("cstm");
+    let configure = |mut cmd: Command, session: &str| {
         cmd.env("CSTM_HOME", home.path().join("state"))
             .env("CSTM_CODEX_WS", &url)
             .env("CSTM_CODEX_TOKEN_FILE", &token)
@@ -58,6 +64,7 @@ async fn deliver(scenario: Scenario) {
             .args(["--session", session, "--json-output"]);
         cmd
     };
+    let command = |session: &str| configure(Command::new(env!("CARGO_BIN_EXE_cstm")), session);
     let run = |session: &str, args: &[&str]| -> Value {
         let out = command(session).args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -70,8 +77,23 @@ async fn deliver(scenario: Scenario) {
     run(target, &["join", "demo", "--as", "target"]);
     let body = format!("review this {}hidden suffix", "가".repeat(120));
     run(sender, &["send", "target", &body]);
+    let upgrade = matches!(scenario, Scenario::Accepted { upgrade: true });
+    #[cfg(target_os = "linux")]
+    if upgrade {
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_cstm"), &installed).unwrap();
+    }
     let start = || {
-        tokio::process::Command::from(command(target))
+        let mut cmd = if upgrade {
+            configure(Command::new(&installed), target)
+        } else {
+            command(target)
+        };
+        if upgrade {
+            cmd.env("CSTM_SERVICE_EXECUTABLE", &installed)
+                .env_remove("SYSTEMD_EXEC_PID")
+                .env("INVOCATION_ID", "test");
+        }
+        tokio::process::Command::from(cmd)
             .args(["daemon", "run"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -80,8 +102,8 @@ async fn deliver(scenario: Scenario) {
             .unwrap()
     };
 
-    timeout(Duration::from_secs(10), async {
-        if matches!(scenario, Scenario::Accepted) {
+    timeout(Duration::from_secs(15), async {
+        if matches!(scenario, Scenario::Accepted { upgrade: false }) {
             // Stop while the WebSocket handshake is waiting. No turn could
             // have begun. Immediate restart must still deliver this job.
             let mut child = start();
@@ -151,18 +173,29 @@ async fn deliver(scenario: Scenario) {
                         .unwrap();
                         break;
                     }
-                    // Stop after the write. The worker must still record a
-                    // delayed acceptance before the stop command succeeds.
-                    let mut stopping = tokio::process::Command::from(command(target))
-                        .args(["daemon", "stop"])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::piped())
-                        .kill_on_drop(true)
-                        .spawn()
-                        .unwrap();
-                    sleep(Duration::from_millis(300)).await;
-                    assert!(stopping.try_wait().unwrap().is_none());
-                    stop = Some(stopping);
+                    // Delay acceptance until shutdown has actually begun.
+                    if upgrade {
+                        use tokio::io::{AsyncBufReadExt, BufReader};
+                        let next = home.path().join("next");
+                        fs::copy(env!("CARGO_BIN_EXE_cstm"), &next).unwrap();
+                        fs::rename(next, &installed).unwrap();
+                        let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+                        let event = log.next_line().await.unwrap().unwrap();
+                        assert!(event.contains("executable replaced"), "{event}");
+                        assert!(child.try_wait().unwrap().is_none());
+                        assert_eq!(run(target, &["inbox"])[0]["state"], "sending");
+                    } else {
+                        let mut stopping = tokio::process::Command::from(command(target))
+                            .args(["daemon", "stop"])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::piped())
+                            .kill_on_drop(true)
+                            .spawn()
+                            .unwrap();
+                        sleep(Duration::from_millis(300)).await;
+                        assert!(stopping.try_wait().unwrap().is_none());
+                        stop = Some(stopping);
+                    }
                     if matches!(scenario, Scenario::FailedDrain) {
                         rusqlite::Connection::open(home.path().join("state/state.sqlite"))
                             .unwrap().execute_batch(
@@ -216,6 +249,17 @@ async fn deliver(scenario: Scenario) {
                 "submitted"
             };
             assert_eq!(run(target, &["inbox"])[0]["state"], expected);
+        }
+        if upgrade {
+            assert_eq!(child.wait().await.unwrap().code(), Some(75));
+            assert_eq!(run(target, &["daemon", "status"])["running"], false);
+            // The replacement must obtain the lock without replaying the DM.
+            child = start();
+            while run(target, &["daemon", "status"])["running"] != true {
+                sleep(Duration::from_millis(30)).await;
+            }
+            assert!(timeout(Duration::from_millis(700), server.accept()).await.is_err());
+            assert_eq!(run(target, &["inbox"])[0]["state"], "submitted");
         }
         if let Some(mut stopping) = stop {
             assert!(stopping.wait().await.unwrap().success());

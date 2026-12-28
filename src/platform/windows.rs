@@ -107,17 +107,24 @@ pub fn detach(cmd: &mut Command) {
     cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
 }
 
+pub fn executable_id(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 // A second lock indicates readiness only after the worker opened the database.
 // The OS releases it on exit, including crashes. No TCP control port is needed.
-pub async fn running(dir: &Path) -> Result<bool> {
+pub async fn daemon_peer(dir: &Path) -> Result<Option<super::DaemonPeer>> {
     let file = match fs::File::open(dir.join("daemon.ready")) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     match file.try_lock_shared() {
-        Ok(()) => Ok(false),
-        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Ok(()) => Ok(None),
+        Err(fs::TryLockError::WouldBlock) => Ok(Some(super::DaemonPeer { pid: None })),
         Err(e) => Err(e.into()),
     }
 }
@@ -135,13 +142,13 @@ pub struct Shutdown {
 }
 
 impl Shutdown {
-    pub async fn finish(self, lock: fs::File) -> Result<()> {
+    pub async fn finish(self, lock: fs::File) -> Result<std::process::ExitCode> {
         if self.stop.try_exists()? {
             fs::rename(&self.stop, self.stop.with_file_name("daemon.stopped"))?;
         }
         drop(lock);
         drop(self.ready);
-        Ok(())
+        Ok(std::process::ExitCode::SUCCESS)
     }
 }
 
@@ -160,7 +167,7 @@ pub async fn shutdown(dir: &Path) -> Result<Shutdown> {
 }
 
 pub async fn stop(dir: &Path) -> Result<()> {
-    ensure!(running(dir).await?, "daemon is not running");
+    ensure!(super::running(dir).await?, "daemon is not running");
     // A crash releases the readiness lock too. Require the daemon to
     // return this particular request only after its last successful write.
     let request = uuid::Uuid::new_v4().to_string();
@@ -171,7 +178,7 @@ pub async fn stop(dir: &Path) -> Result<()> {
     // Allow an in-flight network request to reach its ten second timeout.
     for _ in 0..400 {
         sleep(Duration::from_millis(50)).await;
-        if !running(dir).await? {
+        if !super::running(dir).await? {
             ensure!(
                 fs::read_to_string(dir.join("daemon.stopped")).is_ok_and(|value| value == request),
                 "daemon did not confirm a clean shutdown. Check daemon.log and delivery history"
