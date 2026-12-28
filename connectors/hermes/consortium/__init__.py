@@ -31,7 +31,8 @@ def _call(binary, identity, method, params):
         timeout=20,
         check=True,
     )
-    response = json.loads(result.stdout.splitlines()[-1])
+    # Only LF delimits MCP records. Unicode line separators can be DM text.
+    response = json.loads(result.stdout.rstrip("\n").rsplit("\n", 1)[-1])
     if response["id"] != 2:
         raise ValueError("wrong response ID")
     return response["result"]

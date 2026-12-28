@@ -271,7 +271,8 @@ def check(url):
 
     for sid in ("first", "second"):
         assert hermes(sid, action="join", name="demo", alias=sid)["alias"] == sid
-    api(action="send", alias="second", body="only for second")
+    hermes_body = "only\u2028for\u2029second"
+    api(action="send", alias="second", body=hermes_body)
     assert not any(
         m["kind"] == "dm" for m in hermes("first", action="inbox", session="second")
     )
@@ -279,7 +280,7 @@ def check(url):
     assert "error" in hermes("second", action="inbox")
     profile = "primary"
     item = hermes("second", action="inbox")[-1]
-    assert item["body"] == "only for second"
+    assert item["body"] == hermes_body
     assert "error" in hermes("first", action="ack", id=item["id"], session="second")
     assert hermes("second", action="ack", id=item["id"])["id"] == item["id"]
     hermes("second", action="reply", id=item["id"], body="received")
