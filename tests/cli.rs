@@ -689,7 +689,12 @@ esac
         panic!("listener timed out");
     }
     fs::write(state.join("connected"), "").unwrap();
+    // A short hook can still hold an offline guard when metadata returns.
+    let hook = fs::File::open(state.join("agy-1.lock")).unwrap();
+    hook.try_lock_shared().unwrap();
+    assert_eq!(b(&["listen", "--status"])["listening"], false);
     let mut child = listener.spawn().unwrap();
+    drop(hook);
     wait_until(|| state_of(&id) == "submitted");
     assert_eq!(b(&["listen", "--status"])["listening"], true);
     assert_eq!(pre_invocation(&dir, "b", 0), serde_json::json!({}));

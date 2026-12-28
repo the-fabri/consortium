@@ -428,12 +428,16 @@ pub fn claim_recovery(db: &Connection, member: i64, token: &str) -> Result<()> {
     Ok(())
 }
 
-// Read both values in one snapshot so a stop after this point wins.
+// A pending departure suspends delivery through participants, but a listener
+// still belongs to this membership until the departure is confirmed. Read the
+// pause count in the same snapshot so a stop after this point wins.
 pub fn listener_state(db: &Connection, sid: &str) -> Result<Option<(i64, i64)>> {
     Ok(db
         .query_row(
-            "SELECT m.id,coalesce(r.paused,0) FROM participants m
-         LEFT JOIN agy_recovery r ON r.member=m.id WHERE m.session=?",
+            "SELECT m.id,coalesce(r.paused,0) FROM members m
+             LEFT JOIN agy_recovery r ON r.member=m.id
+             LEFT JOIN bindings b ON b.member=m.id
+             WHERE m.session=? AND m.active AND coalesce(b.joining,0)=0",
             [sid],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -649,6 +653,28 @@ pub fn finish(db: &Connection, id: i64, result: Outcome) -> Result<()> {
 mod tests {
     use super::*;
     use crate::actions::execute;
+
+    #[test]
+    fn departure_suspends_work_but_keeps_the_same_listener_until_confirmation() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        initialize(&mut db)?;
+        db.execute_batch("INSERT INTO rooms VALUES('r')")?;
+        let id = insert_member(&db, "agy:a", "agy", "r", "tester")?;
+        db.execute(
+            "INSERT INTO bindings(member,handle,requested,joining) VALUES(?,'h','tester',0)",
+            [id],
+        )?;
+        db.execute("INSERT INTO departures(member) VALUES(?)", [id])?;
+        assert_eq!(membership(&db, "agy:a")?, None);
+        assert_eq!(listener_state(&db, "agy:a")?, Some((id, 0)));
+        assert!(request_recovery(&mut db, id)?.is_none());
+        db.execute("DELETE FROM departures WHERE member=?", [id])?;
+        assert_eq!(membership(&db, "agy:a")?, Some(id));
+        deactivate(&db, id)?;
+        assert_eq!(listener_state(&db, "agy:a")?, None);
+        Ok(())
+    }
+
     #[test]
     fn recovery_is_single_use_and_expires_if_another_listener_starts() -> Result<()> {
         let mut db = Connection::open_in_memory()?;

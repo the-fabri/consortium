@@ -40,7 +40,7 @@ fn recovery(sid: &str, payload: &Value) -> Result<Value> {
     let Some(member) = store::membership(&db, sid)? else {
         return Ok(json!({}));
     };
-    let Some(_lock) = listener_lock(member)? else {
+    let Some(_lock) = offline_guard(member)? else {
         return Ok(json!({}));
     };
     let Some(token) = store::request_recovery(&mut db, member)? else {
@@ -91,18 +91,42 @@ pub fn hook(action: Hook) -> Result<Value> {
 
 // Kernel locks disappear on process exit. Never unlink a lock while a different
 // process could still hold the old inode.
-fn listener_lock(member: i64) -> Result<Option<File>> {
+fn listener_file(member: i64) -> Result<File> {
     let path = crate::home()?.join(format!("agy-{member}.lock"));
-    let file = File::options()
+    Ok(File::options()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .open(path)?;
-    match file.try_lock() {
+        .open(path)?)
+}
+
+// Only the live listener owns an exclusive lock. Hooks can check for an
+// offline listener together; SQLite serializes their actual queue changes.
+fn offline_guard(member: i64) -> Result<Option<File>> {
+    let file = listener_file(member)?;
+    match file.try_lock_shared() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+async fn acquire_listener(member: i64) -> Result<File> {
+    let file = listener_file(member)?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                ensure!(
+                    offline_guard(member)?.is_some(),
+                    "listener already running for this membership"
+                );
+                // A hook or status probe is finishing. Do not block the runtime.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
 }
 
@@ -110,7 +134,7 @@ fn fallback(db: &mut rusqlite::Connection, sid: &str) -> Result<Option<Job>> {
     let Some(member) = store::membership(db, sid)? else {
         return Ok(None);
     };
-    let Some(_lock) = listener_lock(member)? else {
+    let Some(_lock) = offline_guard(member)? else {
         return Ok(None);
     };
     store::claim(db, "agy", Some(member))
@@ -208,7 +232,7 @@ async fn start(
         store::claim_recovery(db, member, token)?;
     }
     check_connection(id).await?;
-    let lock = listener_lock(member)?.context("listener already running for this membership")?;
+    let lock = acquire_listener(member).await?;
     store::listener_started(db, member, previous, recovery)?;
     Ok(lock)
 }
@@ -227,7 +251,7 @@ pub async fn listen(
         store::pause_listener(&db, member)?;
         // Let an in-flight delivery finish without killing the worker.
         for _ in 0..20 {
-            if listener_lock(member)?.is_some() {
+            if offline_guard(member)?.is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -235,7 +259,7 @@ pub async fn listen(
     }
     if status || stop {
         return Ok(
-            json!({"listening":listener_lock(member)?.is_none(),"paused":store::listener_paused(&db, member)?}),
+            json!({"listening":offline_guard(member)?.is_none(),"paused":store::listener_paused(&db, member)?}),
         );
     }
 
@@ -248,7 +272,7 @@ async fn serve(mut db: rusqlite::Connection, sid: &str, id: &str, member: i64) -
     // An IsDaemon command can outlive the host. Release its lock even when
     // there is no traffic, and recheck before every send to keep offline DMs.
     let mut last_check = tokio::time::Instant::now();
-    while store::membership(&db, sid)? == Some(member) && !store::listener_paused(&db, member)? {
+    while store::listener_state(&db, sid)? == Some((member, 0)) {
         if let Some(preparation) = store::prepare(&mut db, "agy", Some(member))? {
             if let Err(error) = check_connection(id).await {
                 preparation.defer(&db)?;
