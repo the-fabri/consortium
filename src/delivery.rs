@@ -18,15 +18,17 @@ pub enum Outcome {
     Unknown,
 }
 
+pub fn rpc_rejected(reply: &Value) -> bool {
+    reply.get("result").is_none()
+        && matches!(reply["error"]["code"].as_i64(), Some(-32602..=-32600))
+}
+
 impl Outcome {
     // Once a prompt was sent, retry only a definite JSON-RPC validation
     // rejection. Internal errors and timeouts can follow real work.
     pub fn rpc(reply: &Value, progressed: bool, accepted: bool) -> Self {
-        if let Some(error) = reply.get("error") {
-            if !progressed
-                && reply.get("result").is_none()
-                && matches!(error["code"].as_i64(), Some(-32602..=-32600))
-            {
+        if reply.get("error").is_some() {
+            if !progressed && rpc_rejected(reply) {
                 return Self::Retry;
             }
             return Self::Unknown;

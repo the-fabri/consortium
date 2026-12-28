@@ -7,14 +7,13 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::fs::{File, TryLockError};
 use std::process::Stdio;
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashMap, time::Duration};
 use tokio::{
     io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
 };
+
+mod sessions;
 
 pub fn hook_group(exe: &str) -> Value {
     let command =
@@ -343,8 +342,7 @@ pub async fn bridge() -> Result<()> {
     let mut responses = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut requests = editor_requests();
     let mut editor = io::stdout();
-    let mut sessions = HashSet::<String>::new();
-    let mut opening = HashMap::new();
+    let mut sessions = sessions::Sessions::default();
     let mut outstanding = HashMap::<String, Prompt>::new();
     let mut timer = tokio::time::interval(Duration::from_millis(500));
     loop {
@@ -352,14 +350,7 @@ pub async fn bridge() -> Result<()> {
             req=requests.recv()=>{
                 let Some(s)=req.transpose()? else{break};
                 let v:Value=serde_json::from_str(&s)?;
-                let sid=v["params"]["sessionId"].as_str();
-                match v["method"].as_str(){
-                    Some("session/new"|"session/load"|"session/resume"|"session/fork")=>{
-                        opening.insert(v["id"].to_string(),sid.map(str::to_owned));
-                    }
-                    Some("session/close")=>{if let Some(id)=sid{sessions.remove(id);}}
-                    _=>()
-                }
+                sessions.request(&v);
                 line(&mut agent,&s).await?;
             }
             resp=responses.next_line()=>{
@@ -380,16 +371,12 @@ pub async fn bridge() -> Result<()> {
                         store::finish(&db,prompt.row_id,outcome)?;
                         continue
                     }
-                    if let Some(fallback)=opening.remove(&v["id"].to_string())
-                        && v.get("result").is_some()
-                        && let Some(sid)=v["result"]["sessionId"].as_str().map(str::to_owned).or(fallback){
-                        sessions.insert(sid);
-                    }
+                    sessions.response(&v);
                 }
                 line(&mut editor,&s).await?;
             }
             _=timer.tick()=>{
-                for sid in &sessions{
+                for sid in sessions.ready(){
                     if outstanding.values().any(|p|&p.session==sid){continue}
                     if let Some(job)=fallback(&mut db,&format!("agy:{sid}"))?{
                         let id=format!("cstm-{}",uuid::Uuid::new_v4());
