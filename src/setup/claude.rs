@@ -1,4 +1,4 @@
-use super::{Paths, SKILL, object, read, save, write};
+use super::{Paths, SKILL, object, read, write};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -111,7 +111,7 @@ impl Plan {
             write(&paths.claude_skill(), self.skill.as_deref(), SKILL)?;
             state["claude_dir"] = json!(paths.claude);
             state["claude_skill"] = json!(SKILL);
-            save(manifest, state)?;
+            paths.save_file(manifest, state, "claude_skill")?;
         }
         if state.get("claude_hooks").is_none() {
             write(
@@ -121,7 +121,7 @@ impl Plan {
             )?;
             state["claude_dir"] = json!(paths.claude);
             state["claude_hooks"] = self.record;
-            save(manifest, state)?;
+            paths.save_file(manifest, state, "claude_hooks")?;
         }
         Ok(())
     }

@@ -62,6 +62,38 @@ impl Paths {
     fn claude_skill(&self) -> PathBuf {
         self.claude.join("skills/consortium/SKILL.md")
     }
+    fn target(&self, key: &str) -> Option<PathBuf> {
+        match key {
+            "skill" => Some(self.skill.clone()),
+            "hooks" => Some(self.hooks.clone()),
+            "claude_skill" => Some(self.claude_skill()),
+            "claude_hooks" => Some(self.claude.join("settings.json")),
+            #[cfg(target_os = "linux")]
+            "unit" => Some(self.unit.clone()),
+            _ => None,
+        }
+    }
+
+    // Resolve directory aliases, but never follow a file symlink. read()
+    // rejects those. A missing target in a different home must not erase
+    // the record needed to uninstall the original copy.
+    fn location(&self, key: &str) -> Result<Value> {
+        let file = self
+            .target(key)
+            .context("unsupported installation target")?;
+        let parent = file.parent().context("missing parent")?;
+        let dir = parent
+            .ancestors()
+            .find(|dir| dir.exists())
+            .context("missing installation directory")?;
+        let path = dir.canonicalize()?.join(file.strip_prefix(dir)?);
+        Ok(serde_json::to_value(path)?)
+    }
+
+    fn save_file(&self, manifest: &Path, state: &mut Value, key: &str) -> Result<()> {
+        state["locations"][key] = self.location(key)?;
+        save(manifest, state)
+    }
     fn group(&self) -> Value {
         #[cfg(unix)]
         return crate::agy::hook_group(&self.quoted_exe());
@@ -173,6 +205,10 @@ fn managed() -> Result<(fs::File, PathBuf, Value)> {
     lock.try_lock().context("another setup is running")?;
     let path = dir.join("setup.json");
     let state = object(read(&path)?.as_deref())?;
+    ensure!(
+        state["locations"].is_null() || state["locations"].is_object(),
+        "invalid installation paths"
+    );
     Ok((lock, path, state))
 }
 
@@ -194,6 +230,24 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
     let agy = matches!(harness, None | Some(Harness::Agy));
     let codex = matches!(harness, None | Some(Harness::Codex));
     let claude = matches!(harness, None | Some(Harness::Claude));
+    let mut targets = vec!["skill"];
+    if agy {
+        targets.push("hooks");
+    }
+    if claude {
+        targets.extend(["claude_hooks", "claude_skill"]);
+    }
+    if service {
+        targets.push("unit");
+    }
+    for &key in &targets {
+        if let Some(location) = state["locations"].get(key) {
+            ensure!(
+                *location == paths.location(key)?,
+                "{key} is managed in another location. Use the original home and profile or a separate state directory"
+            );
+        }
+    }
     let claude_plan = claude.then(|| claude::plan(&paths, &state)).transpose()?;
     ensure!(
         skill.is_none()
@@ -253,7 +307,7 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
     if skill.as_deref() != Some(SKILL) {
         write(&paths.skill, skill.as_deref(), SKILL)?;
         state["skill"] = json!(SKILL);
-        save(&manifest, &state)?;
+        paths.save_file(&manifest, &mut state, "skill")?;
     }
     if let Some(plan) = claude_plan {
         plan.apply(&paths, &manifest, &mut state)?;
@@ -275,11 +329,18 @@ pub fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
             state["created_hooks"] = json!(raw.is_none());
         }
         state["hooks"] = paths.group();
-        save(&manifest, &state)?;
+        paths.save_file(&manifest, &mut state, "hooks")?;
     }
     #[cfg(target_os = "linux")]
     if service {
         systemd::enable(&paths, &manifest, &mut state)?;
+    }
+    // Only an explicit, validated setup in the original profile may bind
+    // pathless records from an older installer. Never adopt unrecorded files.
+    for key in targets {
+        if state.get(key).is_some() && state["locations"].get(key).is_none() {
+            paths.save_file(&manifest, &mut state, key)?;
+        }
     }
     Ok(
         json!({"skill":paths.skill,"codex_mcp":codex,"agy_hooks":agy,"claude_hooks":claude,"service_requested":service}),
@@ -327,6 +388,7 @@ pub fn uninstall() -> Result<Value> {
             save(&manifest, &state)?;
         }
     }
+    let mut pathless = false;
     for key in ["unit", "hooks", "claude_hooks", "claude_skill", "skill"] {
         if state.get(key).is_none() {
             continue;
@@ -336,6 +398,15 @@ pub fn uninstall() -> Result<Value> {
             continue;
         }
         if key.starts_with("claude_") && state["claude_dir"] != json!(paths.claude) {
+            preserved.push(key);
+            continue;
+        }
+        if state["locations"].get(key).is_none() {
+            pathless = true;
+            preserved.push(key);
+            continue;
+        }
+        if paths.target(key).is_none() || state["locations"][key] != paths.location(key)? {
             preserved.push(key);
             continue;
         }
@@ -388,12 +459,16 @@ pub fn uninstall() -> Result<Value> {
             preserved.push(key)
         } else {
             state.as_object_mut().unwrap().remove(key);
+            state["locations"].as_object_mut().unwrap().remove(key);
             if state.get("claude_hooks").is_none() && state.get("claude_skill").is_none() {
                 state.as_object_mut().unwrap().remove("claude_dir");
             }
             removed.push(key);
             save(&manifest, &state)?;
         }
+    }
+    if pathless {
+        notes.push("Kept entries without a recorded path. Repeat setup in their original home before removing them.");
     }
     Ok(
         json!({"unregistered":removed,"preserved_modified":preserved,"notes":notes,"data_preserved":true}),

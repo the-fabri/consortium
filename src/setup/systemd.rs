@@ -56,7 +56,7 @@ pub(super) fn enable(paths: &Paths, manifest: &Path, state: &mut Value) -> Resul
     if !paths.unit.exists() {
         write(&paths.unit, None, &unit)?;
         state["unit"] = json!(unit);
-        save(manifest, state)?;
+        paths.save_file(manifest, state, "unit")?;
     }
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "--now", UNIT])?;

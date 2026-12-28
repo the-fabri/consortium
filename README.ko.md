@@ -115,6 +115,7 @@ cstm reply 94aa14d9-e0fe-4321-ad4a-22805a83c340 'src/store.rs를 확인해 주�
 - 업데이트할 때는 진행 중인 전달이 끝날 때까지 기다린 뒤 수동 데몬을 `cstm daemon stop`으로 종료하세요. Homebrew에서는 `brew upgrade cstm`을 실행하고, cargo-binstall에서는 설치 명령을 다시 실행합니다. 소스에서 빌드한다면 `--tag`에 새 버전을 지정하세요. 직접 내려받았다면 같은 경로의 실행 파일을 교체하세요. 사용 중인 하네스별 설정 명령을 다시 실행하고 데몬을 재시작한 후 세션을 다시 여세요. 실행 중인 Linux 사용자 서비스는 `systemctl --user restart cstm.service`로 재시작합니다.
 - 설치 방법을 바꾸거나 CLI를 제거하려면 설치했던 계정과 환경에서 **먼저** `cstm uninstall`을 실행합니다. 설치 기록과 일치하는 사용자 서비스, MCP, 훅, 스킬만 등록 해제합니다. 사용자가 수정한 항목은 그대로 두고 목록에 표시합니다. JSON 출력에서는 `preserved_modified`에 해당 목록이 담깁니다. 수동 데몬은 `cstm daemon stop`으로 종료합니다. 이후 `brew uninstall cstm` 또는 `cargo uninstall cstm`을 실행하거나 직접 내려받은 파일을 삭제하세요. 이전에 Cargo로 `~/.local`에 설치했다면 `cargo uninstall --root "$HOME/.local" cstm`을 사용합니다. DB와 메시지는 남습니다.
 - `setup`은 바이너리의 절대 경로를 사용합니다. 경로를 옮기려면 기존 위치에서 등록을 해제한 뒤 새 위치에서 설정하세요. 관리 기록은 상태 디렉터리의 `setup.json`에 저장합니다.
+- 현재 소스 빌드에서 `uninstall`은 설치 경로와 기록된 내용이 모두 일치할 때만 관리 항목을 제거합니다. 다른 홈에 있는 파일과 경로를 기록하지 않은 예전 항목은 보존합니다. 기록에 경로가 없으면 원래 홈과 프로필에서 해당 하네스의 `setup`을 다시 실행한 뒤 제거하세요.
 
 새 명령마다 별도의 프로세스로 실행해도 세션 식별자가 같으면 기존 참여 관계가 유지됩니다. `--session 하네스:ID`, `CSTM_SESSION`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` 순서로 식별자를 선택합니다. 자동 식별을 사용하려면 하네스가 실행하는 셸에서 호출하세요.
 

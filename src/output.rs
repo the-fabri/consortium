@@ -501,7 +501,7 @@ pub fn render(command: &Command, v: &Value) -> String {
             }
             if !items(&v["preserved_modified"]).is_empty() {
                 lines.push(format!(
-                    "{} Kept modified entries: {}",
+                    "{} Kept entries with changes or unverified locations: {}",
                     s.warn("!"),
                     names("preserved_modified")
                 ));

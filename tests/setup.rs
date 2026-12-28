@@ -215,6 +215,77 @@ fn mcp_binds_each_call_to_its_thread_and_excludes_admin_actions() {
 }
 
 #[test]
+fn shared_state_does_not_own_an_identical_copy_in_another_home() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let state = first.path().join("state");
+    let cmd = |home: &tempfile::TempDir, args: &[&str]| {
+        isolated(home)
+            .env("CSTM_HOME", &state)
+            .arg("--json-output")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(cmd(&first, &["setup", "agy"]).status.success());
+    let manifest = state.join("setup.json");
+    let saved = fs::read(&manifest).unwrap();
+    let paths = [
+        ".gemini/config/hooks.json",
+        ".agents/skills/consortium/SKILL.md",
+    ];
+    for path in paths {
+        let target = second.path().join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(first.path().join(path), target).unwrap();
+    }
+    assert!(!cmd(&second, &["setup", "agy"]).status.success());
+    assert!(cmd(&second, &["uninstall"]).status.success());
+    assert_eq!(fs::read(&manifest).unwrap(), saved);
+    for path in paths {
+        assert!(second.path().join(path).exists());
+    }
+    assert!(cmd(&first, &["uninstall"]).status.success());
+    for path in paths {
+        assert!(!first.path().join(path).exists());
+        assert!(second.path().join(path).exists());
+    }
+}
+
+#[test]
+fn pathless_install_records_are_preserved_until_explicit_setup() {
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state");
+    let run = |args: &[&str]| {
+        let out = isolated(&home)
+            .env("CSTM_HOME", &state)
+            .args(args)
+            .arg("--json-output")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    run(&["setup", "agy"]);
+    let path = state.join("setup.json");
+    let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("locations").unwrap();
+    fs::write(&path, old.to_string()).unwrap();
+    let skill = home.path().join(".agents/skills/consortium/SKILL.md");
+    let hooks = home.path().join(".gemini/config/hooks.json");
+    assert!(
+        run(&["uninstall"])["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("path")
+    );
+    assert!(skill.exists() && hooks.exists());
+    run(&["setup", "agy"]);
+    run(&["uninstall"]);
+    assert!(!skill.exists() && !hooks.exists());
+}
+
+#[test]
 fn only_upgrade_hooks_that_match_the_previous_install_record() {
     let home = tempfile::tempdir().unwrap();
     let setup = || isolated(&home).args(["setup", "agy"]).output().unwrap();
