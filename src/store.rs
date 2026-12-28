@@ -563,17 +563,24 @@ pub fn claim_in(
     take(tx, harness, member, None)
 }
 
+// A dead worker cannot report its own timeout. Polling for receipts and
+// claiming a job must agree on whether its attempt could have been sent.
+pub(crate) fn expire_attempts(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE messages SET state=CASE WHEN preparation IS NULL THEN 'unknown' ELSE 'pending' END,
+                preparation=NULL WHERE state='sending' AND due<=unixepoch()",
+        [],
+    )?;
+    Ok(())
+}
+
 fn take(
     tx: &rusqlite::Transaction<'_>,
     harness: &str,
     member: Option<i64>,
     preparation: Option<Uuid>,
 ) -> Result<Option<Job>> {
-    tx.execute(
-        "UPDATE messages SET state=CASE WHEN preparation IS NULL THEN 'unknown' ELSE 'pending' END,
-                preparation=NULL WHERE state='sending' AND due<=unixepoch()",
-        [],
-    )?;
+    expire_attempts(tx)?;
     let row = tx.query_row(
         "SELECT e.id,m.session,e.payload FROM entries e JOIN participants m ON m.id=e.recipient
       LEFT JOIN inbound i ON i.local_id=e.id

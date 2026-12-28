@@ -263,6 +263,9 @@ fn transfer(name: &str, resolve: bool, stopping: impl Fn() -> bool) -> Result<Va
         None
     };
     snapshot.commit()?;
+    if !bindings.is_empty() {
+        store::expire_attempts(&db)?;
+    }
     if let Some(seq) = through {
         confirm_resume(&mut db, &link, seq)?;
     } else if bindings.is_empty() && !stopping() {

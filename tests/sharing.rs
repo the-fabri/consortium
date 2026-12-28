@@ -358,6 +358,25 @@ fn final_receipts_survive_leave_or_disconnect_without_an_extra_poll() {
 }
 
 #[test]
+fn sync_can_report_an_expired_attempt_and_fetch_the_next_dm_without_a_worker() {
+    let (h, c, _server) = pair();
+    let sid = "agy:one";
+    let first = h.ok(sid, &["send", "bob", "interrupted"]);
+    let second = h.ok(sid, &["send", "bob", "next"]);
+    c.ok(sid, &["sync", "remote"]);
+    c.db()
+        .execute(
+            "UPDATE messages SET state='sending',due=0 WHERE uuid=?",
+            [first["id"].as_str().unwrap()],
+        )
+        .unwrap();
+    c.ok(sid, &["sync", "remote"]);
+    assert_eq!(c.state(&first), "unknown");
+    assert_eq!(h.state(&first), "unknown");
+    assert_eq!(c.state(&second), "pending");
+}
+
+#[test]
 fn revocation_distinguishes_an_unconfirmed_offer_from_the_rest_of_the_queue() {
     let (h, c, _server) = pair();
     let sid = "agy:one";
