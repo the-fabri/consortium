@@ -115,6 +115,17 @@ fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<()> {
         )?;
     }
     if imports {
+        // v1 offered only the first pending item per remote membership, but
+        // did not record whether a client downloaded it. A forced retirement
+        // before the first v2 poll cannot safely call that item cancelled.
+        tx.execute_batch(
+            "UPDATE messages SET offered=1 WHERE id IN (
+                 SELECT min(msg.id) FROM messages msg JOIN members m ON m.id=msg.recipient
+                 WHERE m.active AND m.harness GLOB '@*' AND m.harness<>'@manual'
+                   AND msg.state='pending'
+                 GROUP BY msg.recipient
+             );",
+        )?;
         // Imported copies use sender=recipient. Their old parent, like host_id,
         // belonged to a different database. Sync restores the host's UUIDs.
         tx.execute_batch(
@@ -147,6 +158,24 @@ mod tests {
             INSERT INTO messages VALUES(9,1,2,'a','b','dm','old',NULL,'submitted',0,123),
                                        (17,2,1,'b','a','dm','answer',9,'pending',0,124);")?;
         Ok(db)
+    }
+
+    #[test]
+    fn retiring_a_v1_remote_before_sync_only_marks_the_old_queue_head_uncertain() -> Result<()> {
+        let mut db = original_database()?;
+        db.execute_batch(
+            "CREATE TABLE inbound(local_id INTEGER,member INTEGER,reported INTEGER,host_id INTEGER);
+             UPDATE members SET harness='@agy', session='@1:remote' WHERE id=1;
+             INSERT INTO messages VALUES(18,2,1,'b','a','dm','later',NULL,'pending',0,125);",
+        )?;
+        initialize(&mut db)?;
+        crate::store::deactivate(&db, 1)?;
+        let mut q = db.prepare("SELECT state FROM messages WHERE recipient=1 ORDER BY id")?;
+        let states = q
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(states, ["unknown", "cancelled"]);
+        Ok(())
     }
 
     #[test]
