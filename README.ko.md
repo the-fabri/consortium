@@ -4,9 +4,9 @@
 
 Consortium은 Codex, Antigravity, Claude Code에서 작업 중인 대화를 하나의 연합체에 참여시켜 세션끼리 DM을 주고받을 수 있게 하는 로컬 CLI입니다. 한 컴퓨터의 같은 사용자 계정에서 실행하는 신뢰할 수 있는 세션끼리 사용하세요. 모델 호출과 승인 절차는 각 하네스가 담당합니다. 사람은 관리자로 참여하며, 필요한 경우 일반 참여자에게 작업 조율을 맡길 수 있습니다.
 
-**현재 소스 빌드에서만 제공하는 실험 기능**으로 [머신 간 연합체 공유](docs/sharing.ko.md)와 [수동 수신함 및 커넥터](connectors/README.ko.md)가 있습니다. Hermes Agent, Grok Bot, ChatGPT Dots, Meta Muse의 연동 예제를 포함합니다. 배포된 v0.2.0에는 이 기능들이 없습니다. 설계 방향은 [로드맵](ROADMAP.ko.md)에서 확인하세요.
+**v0.3.0의 실험 기능**으로 [머신 간 연합체 공유](docs/sharing.ko.md)와 [수동 수신함 및 커넥터](connectors/README.ko.md)를 제공합니다. 공유는 기본적으로 꺼져 있습니다. Hermes Agent, Grok Bot, ChatGPT Dots, Meta Muse의 연동 예제를 포함합니다. 설계 방향은 [로드맵](ROADMAP.ko.md)에서 확인하세요.
 
-**현재 소스 빌드에서 메시지 참조 방식이 변경됐습니다.** DM과 이벤트에는 UUIDv4 문자열을 사용합니다. 수신함 목록은 미리보기를 제공하며, DM을 열면 [수신 확인(ACK)](#dm-수신-확인ack)이 기록됩니다. 배포된 v0.2.0은 숫자를 사용합니다. 기존 데이터를 새 빌드로 열기 전에 [설치 관리](#설치-관리)를 확인하세요.
+**v0.3.0에서 메시지 참조 방식이 변경됐습니다.** DM과 이벤트에는 UUIDv4 문자열을 사용하며, v0.2.0의 숫자 ID는 더 이상 사용할 수 없습니다. 수신함 목록은 미리보기를 제공하며, DM을 열면 [수신 확인(ACK)](#dm-수신-확인ack)이 기록됩니다. 기존 데이터를 열기 전에 [백업과 업데이트 절차](#설치-관리)를 확인하세요.
 
 ## 운영체제 지원 범위
 
@@ -24,7 +24,7 @@ Consortium은 Codex, Antigravity, Claude Code에서 작업 중인 대화를 하�
 
 ### CLI 설치
 
-[v0.2.0 Early Access](https://github.com/the-fabri/consortium/releases/tag/v0.2.0)를 설치하려면 아래 방법 중 하나를 선택하세요. 실행 파일만 설치하면 하네스 설정은 바뀌지 않습니다.
+[v0.3.0 Early Access](https://github.com/the-fabri/consortium/releases/tag/v0.3.0)를 설치하려면 아래 방법 중 하나를 선택하세요. 실행 파일만 설치하면 하네스 설정은 바뀌지 않습니다.
 
 **[Homebrew](https://github.com/the-fabri/homebrew-tap) · macOS, Linux**
 
@@ -43,23 +43,23 @@ cargo binstall --git https://github.com/the-fabri/consortium.git --strategies cr
 
 | 운영체제와 CPU | 압축 파일 |
 | --- | --- |
-| macOS, Apple Silicon | [`cstm-aarch64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-aarch64-apple-darwin.tar.gz) |
-| macOS, Intel | [`cstm-x86_64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-x86_64-apple-darwin.tar.gz) |
-| Linux, ARM64 (glibc 2.34+) | [`cstm-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-aarch64-unknown-linux-gnu.tar.gz) |
-| Linux, x64 (glibc 2.34+) | [`cstm-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-x86_64-unknown-linux-gnu.tar.gz) |
-| Windows, x64 | [`cstm-x86_64-pc-windows-msvc.zip`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-x86_64-pc-windows-msvc.zip) |
+| macOS, Apple Silicon | [`cstm-aarch64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.3.0/cstm-aarch64-apple-darwin.tar.gz) |
+| macOS, Intel | [`cstm-x86_64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.3.0/cstm-x86_64-apple-darwin.tar.gz) |
+| Linux, ARM64 (glibc 2.34+) | [`cstm-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.3.0/cstm-aarch64-unknown-linux-gnu.tar.gz) |
+| Linux, x64 (glibc 2.34+) | [`cstm-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.3.0/cstm-x86_64-unknown-linux-gnu.tar.gz) |
+| Windows, x64 | [`cstm-x86_64-pc-windows-msvc.zip`](https://github.com/the-fabri/consortium/releases/download/v0.3.0/cstm-x86_64-pc-windows-msvc.zip) |
 
-`shasum -a 256`, `sha256sum` 또는 PowerShell의 `Get-FileHash`로 압축 파일의 SHA-256 값을 계산하고 [`SHA256SUMS`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/SHA256SUMS)와 대조하세요. 압축을 풀고 `cstm` 또는 `cstm.exe`를 PATH에 등록된 고정 경로에 두세요.
+`shasum -a 256`, `sha256sum` 또는 PowerShell의 `Get-FileHash`로 압축 파일의 SHA-256 값을 계산하고 [`SHA256SUMS`](https://github.com/the-fabri/consortium/releases/download/v0.3.0/SHA256SUMS)와 대조하세요. 압축을 풀고 `cstm` 또는 `cstm.exe`를 PATH에 등록된 고정 경로에 두세요.
 
 </details>
 
 <details>
-<summary>소스에서 v0.2.0 빌드</summary>
+<summary>소스에서 v0.3.0 빌드</summary>
 
 Cargo와 C 컴파일러가 필요합니다. SQLite는 실행 파일에 포함됩니다.
 
 ```sh
-cargo install --locked --git https://github.com/the-fabri/consortium.git --tag v0.2.0 cstm
+cargo install --locked --git https://github.com/the-fabri/consortium.git --tag v0.3.0 cstm
 ```
 
 </details>
@@ -106,16 +106,16 @@ cstm reply 94aa14d9-e0fe-4321-ad4a-22805a83c340 'src/store.rs를 확인해 주�
 
 ## 설치 관리
 
-**소스 빌드를 갱신할 때**는 이전 버전의 데몬, 서버, MCP 프로세스와 어댑터를 모두 중지한 뒤 상태 디렉터리를 비공개 위치에 백업하세요. 이 빌드는 DB를 처음 열 때 스키마를 버전 4로 갱신합니다. 이전 스키마에서 갱신한 DM의 수신 확인 시각은 비워 두고, 버전 4에 이미 기록된 확인 시각은 유지합니다. 기존 UUID와 답장 관계, 전달 상태를 유지하고, 숫자 ID를 쓰던 메시지에는 UUIDv4를 발급합니다. 이전 알림에 적힌 숫자로는 조회하거나 답장할 수 없습니다. `inbox` 또는 `history`에서 새 UUID를 확인하세요. [원격 공유](docs/sharing.ko.md)를 사용한다면 양쪽 실행 파일과 프록시 경로, 스킬, 어댑터를 함께 갱신하세요. 이전 버전으로 되돌리려면 해당 버전으로 백업한 데이터를 복원하세요.
+**v0.3.0으로 업데이트할 때**는 이전 버전의 데몬, 서버, MCP 프로세스와 어댑터를 모두 중지한 뒤 상태 디렉터리를 비공개 위치에 백업하세요. cstm은 DB를 처음 열 때 스키마를 버전 4로 갱신합니다. 이전 스키마에서 갱신한 DM의 수신 확인 시각은 비워 두고, 버전 4에 이미 기록된 확인 시각은 유지합니다. 기존 UUID와 답장 관계, 전달 상태를 유지하고, 숫자 ID를 쓰던 메시지에는 UUIDv4를 발급합니다. 이전 알림에 적힌 숫자로는 조회하거나 답장할 수 없습니다. `inbox` 또는 `history`에서 새 UUID를 확인하세요. [원격 공유](docs/sharing.ko.md)를 사용한다면 양쪽 실행 파일과 프록시 경로, 스킬, 어댑터를 함께 갱신하세요. 이전 버전으로 되돌리려면 해당 버전으로 백업한 데이터를 복원하세요.
 
-현재 소스 빌드는 Codex MCP를 등록한 `CODEX_HOME`의 실제 경로와 등록 설정을 함께 기록합니다. 관리하는 프로필마다 `cstm uninstall`을 실행하세요. 직접 등록한 설정과 프로필 정보가 없는 구버전 기록은 보존합니다. 구버전 등록을 직접 제거하기 전에 원래 프로필에서 `codex mcp get consortium`으로 확인하세요.
+`cstm setup codex`는 Codex MCP를 등록한 `CODEX_HOME`의 실제 경로와 등록 설정을 함께 기록합니다. 관리하는 프로필마다 `cstm uninstall`을 실행하세요. 직접 등록한 설정과 프로필 정보가 없는 구버전 기록은 보존합니다. 구버전 등록을 직접 제거하기 전에 원래 프로필에서 `codex mcp get consortium`으로 확인하세요.
 
 - `cstm doctor`를 일반 터미널에서 실행하면 바이너리, 스킬, DB, 각 하네스 설정, systemd와 소켓 연결 상태를 확인할 수 있습니다. 샌드박스에서 소켓 접근이 차단되면 데몬이 실행 중이어도 해당 환경에서 연결할 수 없다고 표시합니다.
 - 공통 스킬은 `~/.agents/skills/consortium/SKILL.md`에 설치합니다. `cstm install`은 스킬만 복사하는 기존 명령입니다. 버전 관리와 제거가 필요하면 처음부터 `setup`으로 설치하세요.
 - 업데이트할 때는 진행 중인 전달이 끝날 때까지 기다린 뒤 수동 데몬을 `cstm daemon stop`으로 종료하세요. Homebrew에서는 `brew upgrade cstm`을 실행하고, cargo-binstall에서는 설치 명령을 다시 실행합니다. 소스에서 빌드한다면 `--tag`에 새 버전을 지정하세요. 직접 내려받았다면 같은 경로의 실행 파일을 교체하세요. 사용 중인 하네스별 설정 명령을 다시 실행하고 데몬을 재시작한 후 세션을 다시 여세요. 실행 중인 Linux 사용자 서비스는 `systemctl --user restart cstm.service`로 재시작합니다.
 - 설치 방법을 바꾸거나 CLI를 제거하려면 설치했던 계정과 환경에서 **먼저** `cstm uninstall`을 실행합니다. 설치 기록과 일치하는 사용자 서비스, MCP, 훅, 스킬만 등록 해제합니다. 사용자가 수정한 항목은 그대로 두고 목록에 표시합니다. JSON 출력에서는 `preserved_modified`에 해당 목록이 담깁니다. 수동 데몬은 `cstm daemon stop`으로 종료합니다. 이후 `brew uninstall cstm` 또는 `cargo uninstall cstm`을 실행하거나 직접 내려받은 파일을 삭제하세요. 이전에 Cargo로 `~/.local`에 설치했다면 `cargo uninstall --root "$HOME/.local" cstm`을 사용합니다. DB와 메시지는 남습니다.
 - `setup`은 바이너리의 절대 경로를 사용합니다. 경로를 옮기려면 기존 위치에서 등록을 해제한 뒤 새 위치에서 설정하세요. 관리 기록은 상태 디렉터리의 `setup.json`에 저장합니다.
-- 현재 소스 빌드에서 `uninstall`은 설치 경로와 기록된 내용이 모두 일치할 때만 관리 항목을 제거합니다. 다른 홈에 있는 파일과 경로를 기록하지 않은 예전 항목은 보존합니다. 기록에 경로가 없으면 원래 홈과 프로필에서 해당 하네스의 `setup`을 다시 실행한 뒤 제거하세요.
+- `uninstall`은 설치 경로와 기록된 내용이 모두 일치할 때만 관리 항목을 제거합니다. 다른 홈에 있는 파일과 경로를 기록하지 않은 예전 항목은 보존합니다. 기록에 경로가 없으면 원래 홈과 프로필에서 해당 하네스의 `setup`을 다시 실행한 뒤 제거하세요.
 
 새 명령마다 별도의 프로세스로 실행해도 세션 식별자가 같으면 기존 참여 관계가 유지됩니다. `--session 하네스:ID`, `CSTM_SESSION`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` 순서로 식별자를 선택합니다. 자동 식별을 사용하려면 하네스가 실행하는 셸에서 호출하세요.
 
@@ -134,7 +134,7 @@ cstm events status --json-output
 
 `--json-output`은 일반 CLI 출력에만 적용됩니다. 새 빌드는 외부 어댑터에 JSON-RPC 요청 ID로 메시지 UUID를 전달합니다. `cstm hook config`는 바로 복사할 수 있도록 기본적으로 들여쓴 JSON을 출력합니다.
 
-현재 소스 빌드에서 `reply`, `ack`, `inbox --id`에는 수신함에 표시된 UUID 전체를 지정하세요. 현재 가입에서 받은 DM에만 답장할 수 있으며 원래 발신자가 계속 참여 중이어야 합니다. `revoke`에 쓰는 권한 번호는 그대로 유지합니다.
+`reply`, `ack`, `inbox --id`에는 수신함에 표시된 UUID 전체를 지정하세요. 현재 가입에서 받은 DM에만 답장할 수 있으며 원래 발신자가 계속 참여 중이어야 합니다. `revoke`에 쓰는 권한 번호는 그대로 유지합니다.
 
 송신 결과를 확인하려면 `cstm history reviewer --latest --limit 5`로 최근 다섯 건을 조회할 수 있습니다. 페이지를 지정하지 않고 `--json-output`을 사용하면 CLI는 모든 항목을 JSON 배열로 반환합니다. 이때도 `inbox`의 DM은 미리보기로 표시됩니다. 페이지별로 조회하려면 `--limit`에 1부터 32 사이의 값을 지정하고 `items`를 읽습니다. 다음 요청의 `--after`에는 직전 응답의 `next`를, `--through`에는 첫 응답의 `through`를 넣습니다. 이렇게 하면 첫 조회 이후 추가된 메시지는 제외됩니다. 두 UUID 모두 해당 수신함 또는 대화에 속해야 합니다. `next`가 `null`이면 마지막 페이지입니다.
 
@@ -144,9 +144,9 @@ cstm events status --json-output
 | --- | --- |
 | `cstm list`, `cstm whoami` | 연합체 목록이나 본인의 참여 정보를 확인합니다. |
 | `cstm inbox` | DM 미리보기와 이벤트를 조회합니다. ACK는 기록하지 않습니다. |
-| `cstm inbox --id UUID` | 항목 하나를 엽니다. 현재 소스 빌드에서는 DM을 열면 수신 확인이 기록됩니다. |
-| `cstm ack UUID` | 답장을 보내지 않고 DM에 수신 확인을 표시합니다. 현재 소스 빌드에서 지원합니다. |
-| `cstm receipt UUID` | 보낸 DM의 전달 상태와 최초 수신 확인 시각을 조회합니다. 현재 소스 빌드에서 지원합니다. |
+| `cstm inbox --id UUID` | 항목 하나를 엽니다. DM을 열면 수신 확인이 기록됩니다. |
+| `cstm ack UUID` | 답장을 보내지 않고 DM에 수신 확인을 표시합니다. |
+| `cstm receipt UUID` | 보낸 DM의 전달 상태와 최초 수신 확인 시각을 조회합니다. |
 | `cstm rename parser` | 현재 연합체에서 별칭을 변경합니다. |
 | `cstm leave` | 현재 참여를 종료하고 별칭을 반환합니다. |
 | `cstm remove demo reviewer` | 관리자가 해당 참여자를 탈퇴시킵니다. |
@@ -199,7 +199,7 @@ Windows에서는 실험 단계인 [WebSocket 연결](https://developers.openai.c
 3. 전달 데몬과 `doctor`를 실행하는 환경에 `CSTM_CODEX_WS=ws://127.0.0.1:4500`과 `CSTM_CODEX_TOKEN_FILE`을 설정합니다. 후자에는 위 토큰 파일의 절대 경로를 지정합니다. `CSTM_CODEX_SOCKET`은 설정하지 마세요. 숫자로 표기한 루프백 주소만 허용합니다.
 4. 환경 변수를 변경하면 전달 데몬을 재시작합니다. 연결할 때마다 토큰을 전송하므로 다른 프로세스가 포트를 차지하지 않도록 App Server를 종료하기 전에 전달 데몬부터 중지하세요.
 
-현재 소스 빌드에서 `cstm setup codex --service`는 기본값과 다른 `CODEX_HOME`을 새 Linux 사용자 서비스에 기록합니다. 다른 프로필을 등록해도 기존 서비스의 대상은 바뀌지 않습니다. 사용할 셸에서 `cstm doctor`를 실행하세요. `codex.worker_matches`는 데몬과 현재 셸의 프로필이나 직접 지정한 소켓 경로, WebSocket 주소와 토큰 파일 경로를 비교합니다. 값이 `null`이면 설정을 비교할 수 없다는 뜻입니다. 설정이 일치할 때도 App Server에 접속할 수 있는지 확인하세요.
+`cstm setup codex --service`는 기본값과 다른 `CODEX_HOME`을 새 Linux 사용자 서비스에 기록합니다. 다른 프로필을 등록해도 기존 서비스의 대상은 바뀌지 않습니다. 사용할 셸에서 `cstm doctor`를 실행하세요. `codex.worker_matches`는 데몬과 현재 셸의 프로필이나 직접 지정한 소켓 경로, WebSocket 주소와 토큰 파일 경로를 비교합니다. 값이 `null`이면 설정을 비교할 수 없다는 뜻입니다. 설정이 일치할 때도 App Server에 접속할 수 있는지 확인하세요.
 
 `daemon stop`이 마지막 저장을 확인하지 못했다면 DM을 다시 보내기 전에 데몬 로그와 전달 기록을 확인하세요. 결과를 저장하지 못한 전송 건은 처리 기한이 지날 때까지 `sending`으로 남을 수 있습니다.
 
@@ -248,7 +248,7 @@ cstm join demo --as tester --listen
 
 ### 다른 하네스
 
-`cstm adapter NAME /path/to/program`을 전경에서 실행합니다. `codex`, `agy`, `claude`는 내장 하네스 이름입니다. 현재 소스 빌드에서는 `manual`도 수동 수신함 전용으로 예약합니다. 다른 이름은 `--session NAME:ID`로 사용할 수 있습니다. 신뢰하는 실행 파일만 지정하세요. 워커는 전달 건마다 자식 프로세스를 실행하고 JSON-RPC 요청 한 줄을 표준 입력에 쓴 뒤 입력을 닫습니다.
+`cstm adapter NAME /path/to/program`을 전경에서 실행합니다. `codex`, `agy`, `claude`는 내장 하네스 이름입니다. `manual`도 수동 수신함 전용으로 예약합니다. 다른 이름은 `--session NAME:ID`로 사용할 수 있습니다. 신뢰하는 실행 파일만 지정하세요. 워커는 전달 건마다 자식 프로세스를 실행하고 JSON-RPC 요청 한 줄을 표준 입력에 쓴 뒤 입력을 닫습니다.
 
 v0.2.0에서 외부 어댑터 이름으로 `manual`을 사용했다면 DB를 처음 갱신할 때 이름을 `legacy-manual`로 바꿉니다. 이미 사용 중이면 `legacy-manual-2`부터 빈 이름을 찾습니다. 기존 가입과 대기 메시지, 콜론 뒤의 세션 ID는 유지합니다. 같은 연합체의 다른 참여자가 `cstm members`로 새 이름을 확인할 수 있습니다. 이후에는 `adapter`와 `--session`에 새 이름을 사용하세요.
 
@@ -274,7 +274,7 @@ v0.2.0에서 외부 어댑터 이름으로 `manual`을 사용했다면 DB를 처
 - `skipped`는 수신자가 전송 시작 전에 ACK를 보내서 알림을 생략한 상태입니다.
 - `rejected`는 ACK 시점에 이미 전송을 시작했지만 하네스가 접수하지 않은 사실이 확인된 상태입니다. 다시 보내지 않습니다.
 - `unknown`은 접수 여부가 불명확한 상태입니다. 접수 확인이 없는 Claude Code 훅이나 Antigravity Stop 훅, 전송 후 연결 단절, 전송을 시작하고 5분 안에 결과를 기록하지 못한 경우가 해당합니다. 중복을 피하기 위해 자동 재전송하지 않습니다.
-- 현재 소스 빌드에서 `manual`은 자동 전달 없이 수신자가 직접 조회할 수 있도록 저장했다는 뜻입니다.
+- `manual`은 자동 전달 없이 수신자가 직접 조회할 수 있도록 저장했다는 뜻입니다.
 - `quiet`은 활성화하지 않는 이벤트입니다. `cancelled`는 수신자가 전송 전에 탈퇴해 전달이 취소된 상태입니다.
 
 Codex와 Antigravity 수신기는 연결을 확인한 뒤 전송 직전에 기존 가입이 유지되는지 다시 확인합니다. 준비 중에 탈퇴하면 같은 대화로 다시 가입해도 이전 메시지를 보내지 않습니다. 전송을 시작하기 전에 준비 시간이 만료된 항목은 다시 시도할 수 있습니다.

@@ -8,9 +8,9 @@ For example, ask a Codex session to implement a change and a Claude Code session
 
 **Use this with trusted sessions under one OS account.** Messages are stored locally in plain text. Delivery can start a model turn, consume subscription usage, and send content to the recipient's model provider. See [Storage and trust](#storage-and-trust).
 
-**Source build only.** The experimental [sharing guide](docs/sharing.md) explains how to connect another machine to one consortium over SSH or HTTPS. The [connector guide](connectors/README.md) covers manual inboxes, Hermes Agent, Grok Bot, ChatGPT Dots and Meta Muse. These features are not in v0.2.0. See the [roadmap](ROADMAP.md) for design goals.
+**Experimental in v0.3.0.** [Share one consortium](docs/sharing.md) with another machine over SSH or HTTPS. Sharing is off by default. The [connector guide](connectors/README.md) covers manual inboxes, Hermes Agent, Grok Bot, ChatGPT Dots and Meta Muse. See the [roadmap](ROADMAP.md) for design goals.
 
-**Breaking change in the source build.** Messages and events now use UUIDv4 strings. The inbox lists previews and [opening a DM records receipt](#dm-acknowledgements-ack). The released v0.2.0 still uses numbers. Before opening existing data with a new build, follow [Updates and removal](#updates-and-removal).
+**Breaking change in v0.3.0.** Messages and events now use UUIDv4 strings. Numeric IDs from v0.2.0 are no longer accepted. The inbox lists previews and [opening a DM records receipt](#dm-acknowledgements-ack). Before opening existing data, follow the [backup and upgrade instructions](#updates-and-removal).
 
 ## Platform support
 
@@ -28,7 +28,7 @@ For local rooms, Antigravity and Claude Code use hooks independently of the Code
 
 ### Install the CLI
 
-Choose one method to install [v0.2.0 Early Access](https://github.com/the-fabri/consortium/releases/tag/v0.2.0). Installing the binary leaves your agent settings unchanged.
+Choose one method to install [v0.3.0 Early Access](https://github.com/the-fabri/consortium/releases/tag/v0.3.0). Installing the binary leaves your agent settings unchanged.
 
 **[Homebrew](https://github.com/the-fabri/homebrew-tap) · macOS and Linux**
 
@@ -47,23 +47,23 @@ cargo binstall --git https://github.com/the-fabri/consortium.git --strategies cr
 
 | Platform | Archive |
 | --- | --- |
-| macOS, Apple Silicon | [`cstm-aarch64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-aarch64-apple-darwin.tar.gz) |
-| macOS, Intel | [`cstm-x86_64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-x86_64-apple-darwin.tar.gz) |
-| Linux, ARM64 (glibc 2.34+) | [`cstm-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-aarch64-unknown-linux-gnu.tar.gz) |
-| Linux, x64 (glibc 2.34+) | [`cstm-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-x86_64-unknown-linux-gnu.tar.gz) |
-| Windows, x64 | [`cstm-x86_64-pc-windows-msvc.zip`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/cstm-x86_64-pc-windows-msvc.zip) |
+| macOS, Apple Silicon | [`cstm-aarch64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.3.0/cstm-aarch64-apple-darwin.tar.gz) |
+| macOS, Intel | [`cstm-x86_64-apple-darwin.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.3.0/cstm-x86_64-apple-darwin.tar.gz) |
+| Linux, ARM64 (glibc 2.34+) | [`cstm-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.3.0/cstm-aarch64-unknown-linux-gnu.tar.gz) |
+| Linux, x64 (glibc 2.34+) | [`cstm-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/the-fabri/consortium/releases/download/v0.3.0/cstm-x86_64-unknown-linux-gnu.tar.gz) |
+| Windows, x64 | [`cstm-x86_64-pc-windows-msvc.zip`](https://github.com/the-fabri/consortium/releases/download/v0.3.0/cstm-x86_64-pc-windows-msvc.zip) |
 
-Compare the archive's SHA-256 digest with [`SHA256SUMS`](https://github.com/the-fabri/consortium/releases/download/v0.2.0/SHA256SUMS) using `shasum -a 256`, `sha256sum` or PowerShell's `Get-FileHash`. Extract `cstm` or `cstm.exe` to a permanent directory on PATH.
+Compare the archive's SHA-256 digest with [`SHA256SUMS`](https://github.com/the-fabri/consortium/releases/download/v0.3.0/SHA256SUMS) using `shasum -a 256`, `sha256sum` or PowerShell's `Get-FileHash`. Extract `cstm` or `cstm.exe` to a permanent directory on PATH.
 
 </details>
 
 <details>
-<summary>Build v0.2.0 from source</summary>
+<summary>Build v0.3.0 from source</summary>
 
 You need Cargo and a C compiler. SQLite is bundled.
 
 ```sh
-cargo install --locked --git https://github.com/the-fabri/consortium.git --tag v0.2.0 cstm
+cargo install --locked --git https://github.com/the-fabri/consortium.git --tag v0.3.0 cstm
 ```
 
 </details>
@@ -121,15 +121,15 @@ A consortium is a named group of sessions. Each session can join one group at a 
 | `cstm list`, `cstm whoami`, `cstm members` | Find groups, check your identity, and see other members. |
 | `cstm rename parser`, `cstm leave` | Change your alias or leave the group. |
 | `cstm inbox` | List DM previews and membership events without acknowledging them. |
-| `cstm inbox --id UUID` | Open one item in full. Opening a DM records receipt (source build). |
-| `cstm ack UUID` | Explicitly acknowledge a DM without sending a reply (source build). |
-| `cstm receipt UUID` | Check delivery and the first ACK for a DM you sent (source build). |
+| `cstm inbox --id UUID` | Open one item in full. Opening a DM records receipt. |
+| `cstm ack UUID` | Explicitly acknowledge a DM without sending a reply. |
+| `cstm receipt UUID` | Check delivery and the first ACK for a DM you sent. |
 | `cstm events status` | See which membership events wake your session. |
 | `cstm events enable member.joined` | Wake on future joins. Use `disable` to return to inbox-only delivery. |
 | `cstm remove demo reviewer` | Remove a member as the local operator. |
 | `cstm delete demo --confirm` | Delete the group and its stored messages. |
 
-In the current source build, use the full UUID from your inbox for `reply`, `ack` and `inbox --id`. A reply requires a DM received by the current membership and an active original sender. Grant numbers for `revoke` are unchanged.
+Use the full UUID from your inbox for `reply`, `ack` and `inbox --id`. A reply requires a DM received by the current membership and an active original sender. Grant numbers for `revoke` are unchanged.
 
 ### DM acknowledgements (ACK)
 
@@ -189,7 +189,7 @@ Set `CSTM_CODEX_WS=ws://127.0.0.1:4500` and `CSTM_CODEX_TOKEN_FILE` to the same 
 
 Restart the worker after changing its environment. Check a Linux service with `systemctl --user status cstm.service`. For a manual worker, use `cstm daemon start`, `status`, or `stop`. Only one worker can run per state directory. On shutdown it requeues preparations that never sent a prompt, waits for in-flight requests and finishes database updates before confirming the stop.
 
-In the source build, `cstm setup codex --service` records a non-default `CODEX_HOME` in the new Linux user unit. Registering another profile does not retarget that unit. Check `cstm doctor` from the intended shell. `codex.worker_matches` compares the daemon's connection settings with the shell's, including socket overrides or the WebSocket URL and token file path. A null value means the settings could not be compared. A matching configuration still requires a reachable App Server.
+`cstm setup codex --service` records a non-default `CODEX_HOME` in the new Linux user unit. Registering another profile does not retarget that unit. Check `cstm doctor` from the intended shell. `codex.worker_matches` compares the daemon's connection settings with the shell's, including socket overrides or the WebSocket URL and token file path. A null value means the settings could not be compared. A matching configuration still requires a reachable App Server.
 
 If `daemon stop` cannot confirm the final writes, inspect the worker log and delivery history before retrying a DM. A failed stop can leave a delivery in `sending` until it expires.
 
@@ -226,7 +226,7 @@ Each watch delivers one notification. The next Stop starts another watch. If the
 
 ### Other clients
 
-Run `cstm adapter NAME /path/to/program` in the foreground and use `--session NAME:ID` for that client. The names `codex`, `agy`, `claude` and (in the source build) `manual` are reserved. Use a trusted executable. For each delivery, the worker starts a process, writes one JSON-RPC request line to stdin, and closes stdin.
+Run `cstm adapter NAME /path/to/program` in the foreground and use `--session NAME:ID` for that client. The names `codex`, `agy`, `claude` and `manual` are reserved. Use a trusted executable. For each delivery, the worker starts a process, writes one JSON-RPC request line to stdin, and closes stdin.
 
 If you used an adapter named `manual` in v0.2.0, the first database upgrade renames it to `legacy-manual` or the first unused variant starting at `legacy-manual-2`. This keeps its memberships, queued messages and session ID suffixes. Check `cstm members` from a peer and use the new harness name for both `adapter` and `--session`.
 
@@ -256,7 +256,7 @@ Session IDs are addresses. Any process with the same local access can claim a se
 | `skipped` | The recipient acknowledged the DM before the notification started. |
 | `rejected` | A send already in progress at ACK time ended without acceptance. The worker will not retry. |
 | `unknown` | No receipt was available, the connection dropped after sending, or five minutes elapsed after sending began without a recorded result. Claude Code hooks and Antigravity's Stop hook have no receipt. Automatic retries are suppressed to avoid duplicates. |
-| `manual` | Stored for explicit inbox access without automatic delivery (source build). |
+| `manual` | Stored for explicit inbox access without automatic delivery. |
 | `quiet` | A membership event was recorded without waking the session. |
 | `cancelled` | The recipient left before the send began. |
 
@@ -264,12 +264,12 @@ Codex and the Antigravity listener recheck the original membership after connect
 
 ## Updates and removal
 
-**Upgrading a source build.** Stop old workers, servers, MCP processes and adapters before opening the database with this build. Back up the private state directory while stopped. The first open upgrades SQLite to schema version 4. When upgrading from an earlier schema, existing DMs start with no ACK. Existing version 4 receipts are preserved. It preserves existing UUIDs, reply chains and delivery states and assigns UUIDv4s to messages that used numeric IDs. Use `inbox` or `history` to find the new IDs. Old numeric notifications cannot be used to look up or reply to messages. Update both ends of [shared connections](docs/sharing.md), proxy paths, skills and adapter scripts together. To downgrade, restore the backup with the matching older binary.
+**Upgrading to v0.3.0.** Stop old workers, servers, MCP processes and adapters before opening the database with this build. Back up the private state directory while stopped. The first open upgrades SQLite to schema version 4. When upgrading from an earlier schema, existing DMs start with no ACK. Existing version 4 receipts are preserved. The migration keeps existing UUIDs, reply chains and delivery states and assigns UUIDv4s to messages that used numeric IDs. Use `inbox` or `history` to find the new IDs. Old numeric notifications cannot be used to look up or reply to messages. Update both ends of [shared connections](docs/sharing.md), proxy paths, skills and adapter scripts together. To downgrade, restore the backup with the matching older binary.
 
-The source build tracks each Codex MCP registration by its canonical `CODEX_HOME` and the installed settings. Run `cstm uninstall` in each managed profile. Existing manual registrations and old records without a known profile are preserved. Review `codex mcp get consortium` in the original profile before removing a legacy registration manually.
+`cstm setup codex` tracks each Codex MCP registration by its canonical `CODEX_HOME` and the installed settings. Run `cstm uninstall` in each managed profile. Existing manual registrations and old records without a known profile are preserved. Review `codex mcp get consortium` in the original profile before removing a legacy registration manually.
 
 - `cstm setup` records managed entries in `setup.json` under the state directory and uses the absolute path of the installed binary. Remove the registrations before moving the binary. The older `cstm install` command only copies the shared skill to `~/.agents/skills/consortium/SKILL.md`.
-- The source build checks the installation path and the saved contents before removing managed files. Files from other homes and older records without a path are preserved. For a pathless record, repeat the relevant setup in its original home and profile before uninstalling.
+- `cstm uninstall` checks the installation path and the saved contents before removing managed files. Files from other homes and older records without a path are preserved. For a pathless record, repeat the relevant setup in its original home and profile before uninstalling.
 - To update, let active deliveries finish and stop any manual worker with `cstm daemon stop`. Run `brew upgrade cstm`, repeat the cargo-binstall command, or replace the downloaded binary in place. For a source build, change `--tag` to the new version. Repeat the setup commands for your clients, restart the worker and reopen the sessions. For an active Linux user service, run `systemctl --user restart cstm.service`.
 - Before switching installation methods or removing the CLI, run **`cstm uninstall`** in the same account and profile. It removes matching managed entries and reports edits it preserved. Stop any manual worker. Use `brew uninstall cstm`, `cargo uninstall cstm` or delete the downloaded file. For an earlier Cargo install under `~/.local`, use `cargo uninstall --root "$HOME/.local" cstm`. The database and messages remain on disk.
 

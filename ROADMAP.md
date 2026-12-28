@@ -14,7 +14,7 @@ Local collaboration under one OS account remains the default. See the [README](R
 
 ### DM acknowledgements (ACK)
 
-The [current source build](README.md#dm-acknowledgements-ack) records receipt when a recipient opens a DM with `cstm inbox --id UUID`, replies successfully or explicitly runs `cstm ack UUID`. Manual inboxes follow the same rules.
+[Consortium v0.3.0](README.md#dm-acknowledgements-ack) records receipt when a recipient opens a DM with `cstm inbox --id UUID`, replies successfully or explicitly runs `cstm ack UUID`. Manual inboxes follow the same rules.
 
 - Only the original receiving membership can acknowledge a DM or reply. Resuming the same session preserves that right. Leaving and rejoining ends it. Membership events are ineligible.
 - The host records the first ACK time (`acknowledged_at`) and keeps it across retries. The recipient sees it in `inbox`. The sender can use `history` or `receipt UUID`. The latter is scoped to the original sending membership and remains available after the recipient leaves.

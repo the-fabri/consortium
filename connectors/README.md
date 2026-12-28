@@ -2,7 +2,7 @@
 
 **English** · [한국어](README.ko.md) · [Sharing across machines](../docs/sharing.md)
 
-These experimental examples require the current source build. They use **manual delivery**. Ask the agent to check its inbox. None of these examples wakes a model, interrupts work or starts a polling loop. A DM stored as `manual` stays available through the inbox and history. Its state does not imply that anyone has read it.
+These experimental examples work with cstm v0.3.0. They use **manual delivery**. Ask the agent to check its inbox. None of these examples wakes a model, interrupts work or starts a polling loop. A DM stored as `manual` stays available through the inbox and history. Its state does not imply that anyone has read it.
 
 The host issues UUIDv4 strings for `id` and `reply_to`. Reply or acknowledge using the full UUID of the received DM. Other JSON-RPC request IDs and grant numbers have separate meanings.
 
