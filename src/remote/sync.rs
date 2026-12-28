@@ -263,6 +263,7 @@ fn transfer(name: &str, resolve: bool, stopping: impl Fn() -> bool) -> Result<Va
         None
     };
     snapshot.commit()?;
+    ack::recover(&mut db, &link.name)?;
     if !bindings.is_empty() {
         store::expire_attempts(&db)?;
     }
@@ -322,7 +323,7 @@ fn transfer(name: &str, resolve: bool, stopping: impl Fn() -> bool) -> Result<Va
             }
             if let Some(reply) = item.get("ack") {
                 let id = message::id(&request["holding"])?;
-                ack::confirm(&tx, *member, id, reply)?;
+                ack::confirm(&tx, *member, id, ack::receipt_time(id, reply)?)?;
             }
             if let Some(id) = request["receipt"]["id"].as_str() {
                 tx.execute(

@@ -33,6 +33,7 @@ In Antigravity, run cstm inside this conversation's `run_command`. It detects `A
 - ACK is visible in history but never wakes the sender. If the sender asks “Let me know when you see this” or is waiting for a decision or status, reply explicitly within the user's instructions. For example, `cstm reply UUID 'I saw the change. I have not tested it yet.'` distinguishes seeing the message from accepting or completing work. Avoid acknowledgement loops.
 - As the sender, treat `acknowledged_at` as receipt by the membership, including anyone using a shared manual inbox. It does not establish who understood the content or agreed to act. A null time does not prove the DM is unread. If you need a response, ask for a reply.
 - If the inbox flags `ack_pending`, open that DM again or use `ack` if you have already seen it. After an uncertain reply check history before considering another send.
+- If a reply succeeds with a UUID and a local `warning`, keep the UUID and do not send the reply again. Tell the user about any requested sync. An explicit sync may also resume a paused departure.
 
 ## Working together
 

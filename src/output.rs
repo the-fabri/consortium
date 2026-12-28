@@ -410,7 +410,7 @@ pub fn render(command: &Command, v: &Value) -> String {
     use Command::*;
     let s = Style::for_stream(io::stdout());
     let ok = s.ok("✓");
-    match command {
+    let mut result = match command {
         Doctor => doctor(v, &s),
         List => roster(v, false, &s),
         Members => roster(v, true, &s),
@@ -578,5 +578,13 @@ pub fn render(command: &Command, v: &Value) -> String {
         Mcp { .. } | Serve { .. } | Acp | Adapter { .. } | Hook { .. } => {
             unreachable!("protocol output is handled directly")
         }
+    };
+    if let Some(warning) = v
+        .get("warning")
+        .or_else(|| v.get(0)?.get("warning"))
+        .and_then(Value::as_str)
+    {
+        result.push_str(&format!("\n  {}", s.warn(&clean(warning))));
     }
+    result
 }

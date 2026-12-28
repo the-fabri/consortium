@@ -7,6 +7,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod recovery;
+pub(super) use recovery::{Settlement, recover, settle};
+
 // Both calls carry the connecting machine's notification snapshot. An
 // inbox open uses the ACK call after the body reaches the client.
 pub(super) fn target(cmd: &Command) -> Option<Uuid> {
@@ -61,7 +64,7 @@ pub(super) fn prepare(db: &mut Connection, link: &Link, member: i64, id: Uuid) -
 
 // Only a definite rejection of every attempt can release an unconfirmed
 // pause. A successful concurrent ACK always wins.
-pub(super) fn undo_attempt(tx: &Transaction<'_>, member: i64, id: Uuid) -> Result<()> {
+fn undo_attempt(tx: &Transaction<'_>, member: i64, id: Uuid) -> Result<()> {
     let key = params![member, id.to_string()];
     tx.execute(
         "UPDATE acknowledgements SET attempts=attempts-1
@@ -76,11 +79,14 @@ pub(super) fn undo_attempt(tx: &Transaction<'_>, member: i64, id: Uuid) -> Resul
     Ok(())
 }
 
-pub(super) fn confirm(tx: &Transaction<'_>, member: i64, id: Uuid, reply: &Value) -> Result<()> {
+pub(super) fn receipt_time(id: Uuid, reply: &Value) -> Result<i64> {
     ensure!(message::id(&reply["id"])? == id, "mismatched ACK");
-    let at = reply["acknowledged_at"]
+    reply["acknowledged_at"]
         .as_i64()
-        .context("missing ACK time")?;
+        .context("missing ACK time")
+}
+
+pub(super) fn confirm(tx: &Transaction<'_>, member: i64, id: Uuid, at: i64) -> Result<()> {
     let started = tx
         .query_row(
             "UPDATE acknowledgements SET acknowledged_at=?,attempts=0

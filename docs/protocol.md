@@ -83,6 +83,8 @@ The host validates the grant, harness, handle and receiving membership and store
 
 The link response for `ack` contains the original `id`, `acknowledged_at` and `state`. For `reply` the same fields are nested under `ack` alongside the new DM's send result. The client consumes these link-only fields before returning the participant result. Upgrade both machines together. Older clients omit the required snapshot on replies, and older hosts cannot confirm the original DM in the reply response.
 
+A valid host result is final even if the client's queue is locked. If the local transaction fails, the client saves the membership handle, original UUID and first ACK time in `ack-recovery.sqlite` in its private state directory. A null time records one definite rejection. Uncertain responses never enter this journal. Sync applies the recorded outcomes and clears them in a single SQLite transaction. Recovery sends no HTTP requests. A successful result with a local `warning` retains its UUID and must not trigger another send.
+
 If every outstanding call was definitely rejected, the client releases its pause. An ambiguous failure keeps the pause and the original send status. The receiving client's inbox list adds `ack_pending: true` when a local hold exists and the host still reports a null time. Reopen the DM or retry `ack` with the same UUID to settle the receipt. After an uncertain reply, inspect history before sending again. When a client reports `holding` for a previously acknowledged DM, sync can also return `ack` with `id` and `acknowledged_at` for that held item. This only reconciles a local request with a committed host ACK. It never creates an ACK. Later messages retain FIFO order.
 
 ### Leaving and resuming delivery

@@ -384,7 +384,13 @@ impl Route {
                         // A lost fetch must not acknowledge an unseen DM. Use
                         // the original binding for both calls, even on rejoin.
                         let receipt = self.call(db, &Command::Ack { id })?;
+                        // The original body may only be returned to the same
+                        // membership, including after a deferred local write.
+                        self.ensure_current(db)?;
                         item["acknowledged_at"] = receipt["acknowledged_at"].clone();
+                        if let Some(note) = receipt.get("warning") {
+                            item["warning"] = note.clone();
+                        }
                         if let Some(state) = receipt.get("state") {
                             item["state"] = state.clone();
                         }
@@ -392,8 +398,11 @@ impl Route {
                 }
             }
             Command::Inbox { id: None, .. } => ack::mark_pending(db, self.member, &mut result)?,
-            Command::Ack { id } => {
-                return Ok(json!({"id":id,"acknowledged_at":result["acknowledged_at"]}));
+            Command::Ack { .. } => {
+                result
+                    .as_object_mut()
+                    .context("invalid ACK")?
+                    .remove("state");
             }
             _ => (),
         }
@@ -408,17 +417,6 @@ impl Route {
         if let Some(id) = ack_id {
             request["notification"] = json!(ack::prepare(db, &self.link, self.member, id)?);
         }
-        let uncertain = |id| {
-            if matches!(cmd, Command::Reply { .. }) {
-                format!(
-                    "reply may have been sent. Check history before retrying. Use ack {id} to confirm receipt without sending another reply"
-                )
-            } else {
-                format!(
-                    "ACK unconfirmed. Reopen with inbox --id {id} or retry ack {id} if you already saw the DM"
-                )
-            }
-        };
         let result = match cmd {
             Command::Leave => self.link.depart(db, Some(self.member), request),
             Command::Inbox { id: None, page } | Command::History { page, .. }
@@ -428,25 +426,19 @@ impl Route {
             }
             _ => self.link.post(&request),
         };
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(
-            tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM members WHERE active AND session=? AND id=?)",
-                params![self.sid, self.member],
-                |r| r.get::<_, bool>(0)
-            )?,
-            "membership changed during remote request"
-        );
-        let mut value = match result {
+        if let Some(id) = ack_id {
+            return self.settle_ack(db, id, matches!(cmd, Command::Reply { .. }), result);
+        }
+        let changes_binding =
+            matches!(cmd, Command::Whoami | Command::Leave | Command::Join { .. });
+        let tx = if changes_binding {
+            db.transaction_with_behavior(TransactionBehavior::Immediate)?
+        } else {
+            db.transaction()?
+        };
+        self.ensure_current(&tx)?;
+        let value = match result {
             Err(e) => {
-                if let Some(id) = ack_id {
-                    if e.is::<Rejected>() {
-                        ack::undo_attempt(&tx, self.member, id)?;
-                        tx.commit()?;
-                        return Err(e);
-                    }
-                    return Err(e.context(uncertain(id)));
-                }
                 if matches!(cmd, Command::Join { .. }) {
                     let attempts: i64 = tx.query_row(
                         "SELECT joining FROM bindings WHERE member=?",
@@ -479,17 +471,6 @@ impl Route {
             }
             bail!("no remote membership; released the local reservation");
         }
-        if let Some(id) = ack_id {
-            let receipt = if matches!(cmd, Command::Reply { .. }) {
-                value
-                    .as_object_mut()
-                    .and_then(|reply| reply.remove("ack"))
-                    .with_context(|| uncertain(id))?
-            } else {
-                value.clone()
-            };
-            ack::confirm(&tx, self.member, id, &receipt).with_context(|| uncertain(id))?;
-        }
         match cmd {
             Command::Join { .. } => {
                 ensure!(value["joined"].is_string(), "join was not confirmed");
@@ -505,15 +486,90 @@ impl Route {
             }
             _ => (),
         }
-        tx.execute(
-            "UPDATE bindings SET joining=0 WHERE member=? AND joining<>0",
-            [self.member],
-        )?;
+        if changes_binding {
+            tx.execute(
+                "UPDATE bindings SET joining=0 WHERE member=? AND joining<>0",
+                [self.member],
+            )?;
+        }
         tx.commit()?;
         if matches!(cmd, Command::Whoami) {
             return Ok(
                 json!({"session":self.sid,"consortium":self.link.name,"alias":value["alias"]}),
             );
+        }
+        Ok(value)
+    }
+    fn ensure_current(&self, db: &Connection) -> Result<()> {
+        ensure!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM members WHERE active AND session=? AND id=?)",
+                params![self.sid, self.member],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "membership changed during remote request"
+        );
+        Ok(())
+    }
+
+    fn settle_ack(
+        &self,
+        db: &mut Connection,
+        id: uuid::Uuid,
+        replying: bool,
+        result: Result<Value>,
+    ) -> Result<Value> {
+        let uncertain = || {
+            if replying {
+                format!(
+                    "reply may have been sent. Check history before retrying. Use ack {id} to confirm receipt without sending another reply"
+                )
+            } else {
+                format!(
+                    "ACK unconfirmed. Reopen with inbox --id {id} or retry ack {id} if you already saw the DM"
+                )
+            }
+        };
+        let mut value = match result {
+            Err(e) if e.is::<Rejected>() => {
+                return Err(match ack::settle(db, self.member, &self.handle, id, None) {
+                    Ok(ack::Settlement::Applied) => e,
+                    Ok(ack::Settlement::Deferred) => e.context(format!(
+                        "request rejected. Run cstm sync {} to record this refusal locally for {id}",
+                        self.link.name
+                    )),
+                    Err(local) => e.context(format!(
+                        "request rejected. Failed to release hold for {id}: {local:#}. Reopen the DM with inbox --id {id} to acknowledge it"
+                    )),
+                });
+            }
+            Err(e) => return Err(e.context(uncertain())),
+            Ok(v) => v,
+        };
+        let receipt = if replying { &value["ack"] } else { &value };
+        let at = ack::receipt_time(id, receipt).with_context(uncertain)?;
+        let saved = if replying {
+            let sent = message::id(&value["id"]).with_context(uncertain)?;
+            value.as_object_mut().unwrap().remove("ack");
+            format!("host saved reply {sent}. Do not resend")
+        } else {
+            format!("host acknowledged {id}")
+        };
+        // The host has committed. From here on a local failure can only
+        // generate a warning, never turn that success into a retryable error.
+        match ack::settle(db, self.member, &self.handle, id, Some(at)) {
+            Ok(ack::Settlement::Applied) => (),
+            Ok(ack::Settlement::Deferred) => {
+                value["warning"] = json!(format!(
+                    "{saved}. Run cstm sync {} to finish local delivery bookkeeping",
+                    self.link.name
+                ))
+            }
+            Err(e) => {
+                value["warning"] = json!(format!(
+                    "{saved}. Could not save local receipt: {e:#}. Retry ack {id}"
+                ))
+            }
         }
         Ok(value)
     }
