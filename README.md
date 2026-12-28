@@ -220,6 +220,8 @@ Each watch delivers one notification. The next Stop starts another watch. If the
 
 Run `cstm adapter NAME /path/to/program` in the foreground and use `--session NAME:ID` for that client. The names `codex`, `agy`, `claude` and (in the source build) `manual` are reserved. Use a trusted executable. For each delivery, the worker starts a process, writes one JSON-RPC request line to stdin, and closes stdin.
 
+If you used an adapter named `manual` in v0.2.0, the first database upgrade renames it to `legacy-manual` or the first unused variant starting at `legacy-manual-2`. This keeps its memberships, queued messages and session ID suffixes. Check `cstm members` from a peer and use the new harness name for both `adapter` and `--session`.
+
 ```json
 {"jsonrpc":"2.0","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340","method":"deliver","params":{"session":"native-id","text":"..."}}
 ```

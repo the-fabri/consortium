@@ -56,12 +56,42 @@ fn version(db: &Connection) -> Result<i64> {
     Ok(version)
 }
 
+// v0.2.0 only: manual was a valid adapter name before shared/manual
+// inboxes existed. Move that namespace once, including its session IDs.
+// Keep this compatibility step entirely inside the unversioned upgrade.
+fn migrate_manual_adapter(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let used = |name: &str| {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM members WHERE harness=?)",
+            [name],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    if used("manual")? {
+        let mut name = "legacy-manual".to_owned();
+        let mut n = 2;
+        while used(&name)? {
+            name = format!("legacy-manual-{n}");
+            n += 1;
+        }
+        tx.execute(
+            "UPDATE members SET harness=?1, session=?1||substr(session,length('manual')+1)
+             WHERE harness='manual'",
+            [&name],
+        )?;
+    }
+    Ok(())
+}
+
 // Both the original local DB and the pre-release sharing DB were unversioned.
 // Rebuild only the queue tables, preserving row numbers and delivery state.
 fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     let old = tx.table_exists(None, "messages")?;
     let imports = tx.table_exists(None, "inbound")?;
     if old {
+        if !tx.table_exists(None, "grants")? {
+            migrate_manual_adapter(tx)?;
+        }
         tx.execute_batch(
             "DROP VIEW IF EXISTS entries;
              DROP INDEX IF EXISTS inbox;
@@ -117,6 +147,35 @@ mod tests {
             INSERT INTO messages VALUES(9,1,2,'a','b','dm','old',NULL,'submitted',0,123),
                                        (17,2,1,'b','a','dm','answer',9,'pending',0,124);")?;
         Ok(db)
+    }
+
+    #[test]
+    fn pre_sharing_manual_adapter_moves_once_without_taking_over_another_harness() -> Result<()> {
+        let mut db = original_database()?;
+        db.execute_batch(
+            "UPDATE members SET session='manual:a', harness='manual' WHERE id=1;
+             INSERT INTO members(room,alias,session,harness)
+             VALUES('r','third','legacy-manual:a','legacy-manual');",
+        )?;
+        initialize(&mut db)?;
+        let renamed = "legacy-manual-2";
+        assert_eq!(crate::store::membership(&db, "legacy-manual-2:a")?, Some(1));
+        assert_eq!(crate::store::membership(&db, "legacy-manual:a")?, Some(3));
+        assert_eq!(crate::store::membership(&db, "manual:a")?, None);
+        assert_eq!(claim(&mut db, renamed, None)?.unwrap().row_id, 17);
+        let result = execute(
+            &mut db,
+            Some("agy:b"),
+            Command::Send {
+                alias: "a".into(),
+                body: "more".into(),
+            },
+        )?;
+        assert_eq!(result["state"], "pending");
+        crate::store::insert_member(&db, "manual:a", "manual", "r", "fourth")?;
+        initialize(&mut db)?;
+        assert_eq!(crate::store::membership(&db, "manual:a")?, Some(4));
+        Ok(())
     }
 
     #[test]

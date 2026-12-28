@@ -241,6 +241,8 @@ cstm join demo --as tester --listen
 
 `cstm adapter NAME /path/to/program`을 전경에서 실행합니다. `codex`, `agy`, `claude`는 내장 하네스 이름입니다. 현재 소스 빌드에서는 `manual`도 수동 수신함 전용으로 예약합니다. 다른 이름은 `--session NAME:ID`로 사용할 수 있습니다. 신뢰하는 실행 파일만 지정하세요. 워커는 전달 건마다 자식 프로세스를 실행하고 JSON-RPC 요청 한 줄을 표준 입력에 쓴 뒤 입력을 닫습니다.
 
+v0.2.0에서 외부 어댑터 이름으로 `manual`을 사용했다면 DB를 처음 갱신할 때 이름을 `legacy-manual`로 바꿉니다. 이미 사용 중이면 `legacy-manual-2`부터 빈 이름을 찾습니다. 기존 가입과 대기 메시지, 콜론 뒤의 세션 ID는 유지합니다. 같은 연합체의 다른 참여자가 `cstm members`로 새 이름을 확인할 수 있습니다. 이후에는 `adapter`와 `--session`에 새 이름을 사용하세요.
+
 ```json
 {"jsonrpc":"2.0","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340","method":"deliver","params":{"session":"native-id","text":"..."}}
 ```
