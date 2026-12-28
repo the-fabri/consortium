@@ -34,6 +34,14 @@ fn record(db: &Connection, member: i64, receipt: &Value, leaving: bool) -> Resul
             "a refusal before ACK must be retried"
         );
     }
+    // A pending offer with a committed ACK is waiting for an in-flight
+    // send. If it returned to pending before departure, the harness
+    // definitively refused it while the ACK response was missing.
+    let state = if state == "cancelled" && ack::timestamp(db, member, id)?.is_some() {
+        "rejected"
+    } else {
+        state
+    };
     db.execute(
         "UPDATE messages SET state=? WHERE recipient=? AND uuid=? AND state='pending'",
         params![state, member, id.to_string()],

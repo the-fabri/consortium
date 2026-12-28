@@ -258,14 +258,70 @@ fn pages_use_membership_scoped_cursors_and_a_stable_upper_bound() {
     assert_eq!(latest["items"][1]["id"], late["id"]);
     let all = client.ok(sid, &["inbox"]);
     assert_eq!(all.as_array().unwrap().len(), 36);
-    assert_eq!(client.ok(sid, &["history", "alice"]), all);
-    assert_eq!(host.ok(sid, &["history", "bob"]), all);
+    let history = client.ok(sid, &["history", "alice"]);
+    assert_eq!(host.ok(sid, &["history", "bob"]), history);
+    assert_eq!(history.as_array().unwrap().len(), 36);
+    for (i, item) in all.as_array().unwrap().iter().enumerate() {
+        assert_eq!(item["id"], history[i]["id"]);
+        assert_eq!(item["preview"], history[i]["body"]);
+        assert_eq!(item["truncated"], false);
+        assert!(item.get("body").is_none());
+        assert!(history[i]["acknowledged_at"].is_null());
+    }
+    assert_eq!(latest["items"][1], all[35]);
     host.reject(sid, &["inbox", "--after", after]);
     host.ok(sid, &["leave"]);
     host.ok("agy:replacement", &["join", "work", "--as", "alice"]);
     client.reject(
         sid,
         &["history", "alice", "--after", after, "--through", through],
+    );
+}
+
+#[test]
+fn opening_and_replying_confirm_only_the_original_remote_dm() {
+    let (h, c, _server) = pair();
+    let sid = "agy:one";
+    h.ok("mock:third", &["join", "work", "--as", "carol"]);
+    let events = c.ok(sid, &["inbox"]);
+    let event = events[0]["id"].as_str().unwrap();
+    assert_eq!(c.ok(sid, &["inbox", "--id", event]), events);
+    c.reject(sid, &["ack", event]);
+    let body = format!("{}hidden", "가".repeat(120));
+    let dm = h.ok(sid, &["send", "bob", &body]);
+    let id = dm["id"].as_str().unwrap();
+    assert_eq!(c.ok(sid, &["sync", "remote"])["imported"], 1);
+    let preview = &c.ok(sid, &["inbox", "--latest", "--limit", "1"])["items"][0];
+    assert_eq!(preview["preview"], "가".repeat(120));
+    assert_eq!(preview["truncated"], true);
+    assert!(preview.get("body").is_none());
+    assert!(c.ok(sid, &["history", "alice"])[0]["acknowledged_at"].is_null());
+    let opened = &c.ok(sid, &["inbox", "--id", id])[0];
+    assert_eq!(opened["body"], body);
+    assert_eq!(opened["state"], "skipped");
+    assert_eq!(c.state(&dm), "skipped");
+    assert!(opened["acknowledged_at"].is_i64());
+    assert_eq!(&h.ok(sid, &["history", "bob"])[0], opened);
+    assert_eq!(&c.ok(sid, &["inbox", "--id", id])[0], opened);
+    let other = h.ok(sid, &["send", "bob", "reply without opening"]);
+    let id = other["id"].as_str().unwrap();
+    c.ok(sid, &["sync", "remote"]);
+    c.reject(sid, &["reply", id, " "]);
+    assert_eq!(c.state(&other), "pending");
+    assert!(c.ok(sid, &["inbox"])[2].get("ack_pending").is_none());
+    assert!(h.ok(sid, &["history", "bob"])[1]["acknowledged_at"].is_null());
+    let sent = c.ok(sid, &["reply", id, "ok"]);
+    assert!(sent.get("ack").is_none());
+    let history = h.ok(sid, &["history", "bob"]);
+    assert_eq!(history[1]["state"], "skipped");
+    assert_eq!(c.state(&other), "skipped");
+    assert!(history[1]["acknowledged_at"].is_i64());
+    assert_eq!(history[2]["reply_to"], id);
+    assert_eq!(history[2]["id"], sent["id"]);
+    assert!(history[2]["acknowledged_at"].is_null());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&c.hook(sid).stdout).unwrap(),
+        json!({})
     );
 }
 
@@ -601,77 +657,133 @@ fn ack_is_scoped_to_the_receiving_membership_even_on_loopback() {
     assert_eq!(history[0]["acknowledged_at"], result["acknowledged_at"]);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stale_offers_and_lost_ack_responses_never_wake_the_recipient() {
-    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
-    use std::{sync::Arc, time::Duration};
-    use tokio::{net::TcpListener, sync::Notify, time::timeout};
+// Delay a sync offer, interrupt a request, or drop only the host's reply.
+// The CLI always talks to a real loopback host, using a fresh pair per test.
+struct InterruptedLink {
+    db: rusqlite::Connection,
+    endpoint: String,
+    proxy: String,
+    offered: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+    stub: tokio::task::JoinHandle<()>,
+}
 
-    let (h, c, server) = pair();
-    let sid = "agy:one";
-    let db = c.db();
-    let key: String = db
-        .query_row("SELECT credential FROM links", [], |r| r.get(0))
-        .unwrap();
-    let endpoint = format!("{}/v2/link", server.1);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = format!("http://{}/v2/link", listener.local_addr().unwrap());
-    let use_endpoint = |url: &str| db.execute("UPDATE links SET endpoint=?", [url]).unwrap();
-    let offered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let handler = {
-        let offered = offered.clone();
-        let release = release.clone();
-        let endpoint = endpoint.clone();
-        move |Json(req): Json<Value>| {
-            let (endpoint, key) = (endpoint.clone(), key.clone());
-            let (offered, release) = (offered.clone(), release.clone());
-            async move {
-                let sync = req["op"] == "sync";
-                let reply = tokio::task::spawn_blocking(move || {
-                    ureq::post(&endpoint)
-                        .config()
-                        .proxy(None)
-                        .build()
-                        .header("Authorization", format!("Bearer {key}"))
-                        .send_json(req)
-                        .unwrap()
-                        .body_mut()
-                        .read_json::<Value>()
-                        .unwrap()
-                })
-                .await
-                .unwrap();
-                if sync {
-                    offered.notify_one();
-                    release.notified().await;
-                    Json(reply).into_response()
-                } else {
-                    // Lose the response after the host has committed the ACK.
-                    StatusCode::BAD_GATEWAY.into_response()
+impl InterruptedLink {
+    async fn new(c: &Device, server: &Server) -> Self {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        use std::sync::Arc;
+        use tokio::{net::TcpListener, sync::Notify};
+
+        let db = c.db();
+        let key: String = db
+            .query_row("SELECT credential FROM links", [], |r| r.get(0))
+            .unwrap();
+        let endpoint = format!("{}/v2/link", server.1);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}/v2/link", listener.local_addr().unwrap());
+        let offered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let handler = {
+            let offered = offered.clone();
+            let release = release.clone();
+            let endpoint = endpoint.clone();
+            move |axum::extract::Path(fault): axum::extract::Path<String>,
+                  Json(req): Json<Value>| {
+                let (endpoint, key) = (endpoint.clone(), key.clone());
+                let (offered, release) = (offered.clone(), release.clone());
+                async move {
+                    let delay_sync = fault == "delay-sync" && req["op"] == "sync";
+                    if fault == "drop-request" {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    let fetch = req["args"]["action"] == "inbox";
+                    let reply = tokio::task::spawn_blocking(move || {
+                        ureq::post(&endpoint)
+                            .config()
+                            .proxy(None)
+                            .build()
+                            .header("Authorization", format!("Bearer {key}"))
+                            .send_json(req)
+                            .unwrap()
+                            .body_mut()
+                            .read_json::<Value>()
+                            .unwrap()
+                    })
+                    .await
+                    .unwrap();
+                    if delay_sync {
+                        offered.notify_one();
+                        release.notified().await;
+                    }
+                    if delay_sync || (fetch && fault == "drop-ack") {
+                        Json(reply).into_response()
+                    } else {
+                        // Lose the response after the host has processed the call.
+                        StatusCode::BAD_GATEWAY.into_response()
+                    }
                 }
             }
-        }
-    };
-    let stub = tokio::spawn(async move {
-        axum::serve(listener, Router::new().route("/v2/link", post(handler)))
+        };
+        let stub = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route("/v2/link/{fault}", post(handler)),
+            )
             .await
             .unwrap();
-    });
+        });
+
+        Self {
+            db,
+            endpoint,
+            proxy,
+            offered,
+            release,
+            stub,
+        }
+    }
+
+    fn interrupt(&self, fault: &str) {
+        let url = format!("{}/{fault}", self.proxy);
+        self.db
+            .execute("UPDATE links SET endpoint=?", [url])
+            .unwrap();
+    }
+
+    fn reconnect(&self) {
+        self.db
+            .execute("UPDATE links SET endpoint=?", [&self.endpoint])
+            .unwrap();
+    }
+}
+
+impl Drop for InterruptedLink {
+    fn drop(&mut self) {
+        self.stub.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_offers_and_lost_ack_responses_never_wake_the_recipient() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let (h, c, server) = pair();
+    let sid = "agy:one";
+    let link = InterruptedLink::new(&c, &server).await;
     let first = h.ok(sid, &["send", "bob", "delayed offer"]);
-    use_endpoint(&proxy);
+    link.interrupt("delay-sync");
     let sync = tokio::process::Command::from(c.command(sid))
         .args(["sync", "remote"])
         .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    timeout(Duration::from_secs(5), offered.notified())
+    timeout(Duration::from_secs(5), link.offered.notified())
         .await
         .unwrap();
-    use_endpoint(&endpoint);
-    c.ok(sid, &["ack", first["id"].as_str().unwrap()]);
-    release.notify_one();
+    link.reconnect();
+    c.ok(sid, &["inbox", "--id", first["id"].as_str().unwrap()]);
+    link.release.notify_one();
     let result = sync.wait_with_output().await.unwrap();
     assert!(result.status.success());
     assert_eq!(
@@ -682,14 +794,18 @@ async fn stale_offers_and_lost_ack_responses_never_wake_the_recipient() {
     let second = h.ok(sid, &["send", "bob", "lost response"]);
     let id = second["id"].as_str().unwrap();
     c.ok(sid, &["sync", "remote"]);
-    use_endpoint(&proxy);
+    link.interrupt("drop-response");
+    // Losing the body must not create an ACK or suppress this offer.
+    c.reject(sid, &["inbox", "--id", id]);
+    assert_eq!(h.state(&second), "pending");
+    assert!(h.ok(sid, &["history", "bob"])[1]["acknowledged_at"].is_null());
     c.reject(sid, &["ack", id]);
     assert_eq!(h.state(&second), "skipped");
     assert_eq!(
         serde_json::from_slice::<Value>(&c.hook(sid).stdout).unwrap(),
         json!({})
     );
-    use_endpoint(&endpoint);
+    link.reconnect();
     let third = h.ok(sid, &["send", "bob", "next"]);
     assert_eq!(c.ok(sid, &["sync", "remote"])["imported"], 1);
     assert_eq!(c.state(&second), "skipped");
@@ -702,23 +818,106 @@ async fn stale_offers_and_lost_ack_responses_never_wake_the_recipient() {
     let fourth = h.ok(sid, &["send", "bob", "in flight"]);
     let id = fourth["id"].as_str().unwrap();
     c.ok(sid, &["sync", "remote"]);
-    db.execute(
-        "UPDATE messages SET state='sending',due=unixepoch()+300 WHERE uuid=?",
-        [id],
-    )
-    .unwrap();
-    use_endpoint(&proxy);
+    link.db
+        .execute(
+            "UPDATE messages SET state='sending',due=unixepoch()+300 WHERE uuid=?",
+            [id],
+        )
+        .unwrap();
+    link.interrupt("drop-response");
     c.reject(sid, &["ack", id]);
-    db.execute(
-        "UPDATE messages SET state='pending',due=0 WHERE uuid=?",
-        [id],
-    )
-    .unwrap();
-    use_endpoint(&endpoint);
+    link.db
+        .execute(
+            "UPDATE messages SET state='pending',due=0 WHERE uuid=?",
+            [id],
+        )
+        .unwrap();
+    link.reconnect();
     c.ok(sid, &["ack", id]);
     assert_eq!(h.state(&fourth), "rejected");
     assert_eq!(c.state(&fourth), "rejected");
-    stub.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_again_after_a_lost_automatic_ack_recovers_the_body_and_first_time() {
+    let (h, c, server) = pair();
+    let sid = "agy:one";
+    let link = InterruptedLink::new(&c, &server).await;
+    let sent = h.ok(sid, &["send", "bob", "open once"]);
+    let id = sent["id"].as_str().unwrap();
+    assert_eq!(c.ok(sid, &["sync", "remote"])["imported"], 1);
+    link.interrupt("drop-ack");
+    let lost = c.command(sid).args(["inbox", "--id", id]).output().unwrap();
+    assert!(!lost.status.success());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains(&format!("inbox --id {id}")));
+    let original = h.ok(sid, &["history", "bob"]);
+    assert!(original[0]["acknowledged_at"].is_i64());
+    assert_eq!(original[0]["state"], "skipped");
+    link.reconnect();
+    assert_eq!(c.ok(sid, &["inbox", "--id", id]), original);
+    assert_eq!(c.state(&sent), "skipped");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&c.hook(sid).stdout).unwrap(),
+        json!({})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ambiguous_replies_expose_a_hold_or_commit_the_original_ack_and_reply_together() {
+    let (h, c, server) = pair();
+    let sid = "agy:one";
+    let link = InterruptedLink::new(&c, &server).await;
+    let blocked = h.ok(sid, &["send", "bob", "unresolved"]);
+    let id = blocked["id"].as_str().unwrap();
+    c.ok(sid, &["sync", "remote"]);
+    link.interrupt("drop-request");
+    c.reject(sid, &["reply", id, "never stored"]);
+    link.reconnect();
+    c.ok(sid, &["sync", "remote"]);
+    assert_eq!(
+        c.ok(sid, &["inbox", "--latest", "--limit", "1"])["items"][0]["ack_pending"],
+        true
+    );
+    let history = h.ok(sid, &["history", "bob"]);
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert!(history[0]["acknowledged_at"].is_null());
+    assert!(history[0].get("ack_pending").is_none());
+    c.ok(sid, &["inbox", "--id", id]);
+    assert!(c.ok(sid, &["inbox"])[0].get("ack_pending").is_none());
+    assert_eq!(h.state(&blocked), "skipped");
+
+    // The reply and ACK committed together. A lost response must not
+    // require a second reply. A departure preserves the worker's refusal.
+    let last = h.ok(sid, &["send", "bob", "leaving"]);
+    let id = last["id"].as_str().unwrap();
+    c.ok(sid, &["sync", "remote"]);
+    link.db
+        .execute(
+            "UPDATE messages SET state='sending',due=unixepoch()+300 WHERE uuid=?",
+            [id],
+        )
+        .unwrap();
+    link.interrupt("drop-response");
+    let lost = c
+        .command(sid)
+        .args(["reply", id, "exactly once"])
+        .output()
+        .unwrap();
+    assert!(!lost.status.success());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("Check history"));
+    link.reconnect();
+    let history = h.ok(sid, &["history", "bob"]);
+    assert_eq!(history.as_array().unwrap().len(), 3);
+    assert!(history[1]["acknowledged_at"].is_i64());
+    assert_eq!(history[2]["reply_to"], id);
+    link.db
+        .execute(
+            "UPDATE messages SET state='pending',due=0 WHERE uuid=?",
+            [id],
+        )
+        .unwrap();
+    c.ok(sid, &["leave"]);
+    assert_eq!(h.state(&last), "rejected");
 }
 
 #[test]
@@ -761,7 +960,11 @@ fn remote_ack_skips_only_unsent_notifications_and_preserves_unreported_results()
         assert!(result["acknowledged_at"].is_i64());
         assert_eq!(row["acknowledged_at"], result["acknowledged_at"]);
     }
-    assert_eq!(c.ok(sid, &["inbox", "--limit", "3"])["items"], history);
+    let inbox = c.ok(sid, &["inbox", "--limit", "3"]);
+    for (i, row) in history.as_array().unwrap().iter().enumerate() {
+        assert_eq!(inbox["items"][i]["id"], row["id"]);
+        assert_eq!(inbox["items"][i]["acknowledged_at"], row["acknowledged_at"]);
+    }
     c.ok(sid, &["leave"]);
     c.ok(sid, &["join", "remote", "--as", "bob"]);
     c.reject(sid, &["ack", first["id"].as_str().unwrap()]);
@@ -825,7 +1028,11 @@ fn durable_import_uses_host_ids_and_does_not_redeliver_after_receipt_loss() {
     let result: Value = serde_json::from_slice(&delivery.stdout).unwrap();
     assert_eq!(result["decision"], "continue");
     let reason = result["reason"].as_str().unwrap();
-    assert!(reason.contains(&format!("reply {id}.")) && reason.contains("offline"));
+    assert!(reason.contains(&format!("inbox --id {id}")) && reason.contains("reply"));
+    let preview: Value = serde_json::from_str(reason.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(preview["preview"], "offline");
+    assert_eq!(preview["truncated"], false);
+    assert!(preview.get("body").is_none());
     assert_eq!(c.ok(sid, &["inbox", "--id", &id])[0]["body"], "offline");
     assert_eq!(c.ok(sid, &["sync", "remote"])["imported"], 0);
     assert_eq!(h.ok(sid, &["history", "bob"])[0]["state"], "unknown");
@@ -927,7 +1134,12 @@ fn manual_credentials_are_room_bound_and_revocation_is_immediate() {
         200
     );
     assert_eq!(c.ok(sid, &["history", "bot"])[1]["body"], "reply");
-    assert!(c.ok(sid, &["history", "bot"])[0]["acknowledged_at"].is_null());
+    let opened = serde_json::from_str::<Value>(text).unwrap();
+    assert!(opened[0]["acknowledged_at"].is_i64());
+    assert_eq!(
+        opened[0]["acknowledged_at"],
+        c.ok(sid, &["history", "bot"])[0]["acknowledged_at"]
+    );
     let args = json!({"action":"ack","id":sent["id"],"acknowledged_at":123});
     let (status, ack) = call("/v2/manual", args.clone());
     assert_eq!(status, 200);

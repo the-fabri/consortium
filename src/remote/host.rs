@@ -167,13 +167,22 @@ impl Grant {
             }
         } else {
             ensure!(!matches!(cmd, Command::Create { .. }), "unsupported action");
-            let joined: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM members
-                 WHERE session=? AND room=? AND active AND harness=?)",
-                params![sid, self.room, h],
-                |r| r.get(0),
-            )?;
-            ensure!(joined, "session has not joined this consortium");
+            let member: i64 = db
+                .query_row(
+                    "SELECT id FROM members
+                 WHERE session=? AND room=? AND active AND harness=?",
+                    params![sid, self.room, h],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .context("session has not joined this consortium")?;
+            // A machine fetch must arrive intact before the client can ACK.
+            // Manual callers have no second process to confirm the fetch.
+            if self.kind == "machine"
+                && let Command::Inbox { id: Some(id), page } = cmd
+            {
+                return store::inbox_item(db, member, id, page);
+            }
         }
         let mut result = store::execute_in(db, Some((&sid, &h)), cmd)?;
         if result.get("session").is_some() {
@@ -226,15 +235,16 @@ impl Grant {
                     return Ok(json!({"inactive":true}));
                 }
                 let command = actions::parse(&args, actions::Access::Participant)?;
-                let ack_id = match command {
-                    Command::Ack { id } => Some(id),
-                    _ => None,
-                };
-                let result = self.participant(db, handle, h, command)?;
+                let ack_id = ack::target(&command);
+                let mut result = self.participant(db, handle, h, command)?;
                 if let Some(id) = ack_id {
                     let member = store::membership(db, &self.address(handle))?
                         .context("no such participant")?;
-                    ack::record(db, member, id, &req["notification"])?;
+                    let receipt = ack::record(db, member, id, &req["notification"])?;
+                    if args["action"] == "ack" {
+                        return Ok(receipt);
+                    }
+                    result["ack"] = receipt;
                 }
                 Ok(result)
             }

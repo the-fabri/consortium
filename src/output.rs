@@ -351,6 +351,11 @@ fn messages(v: &Value, s: &Style, heading: &str) -> String {
                 "  ·  {}",
                 s.ok(&format!("ACK {}", timestamp(&row["acknowledged_at"])))
             )
+        } else if row["ack_pending"] == true {
+            format!(
+                "  ·  {}",
+                s.warn("ACK unconfirmed · retry inbox --id or ack")
+            )
         } else {
             String::new()
         };
@@ -360,11 +365,23 @@ fn messages(v: &Value, s: &Style, heading: &str) -> String {
             s.title(&route),
             s.muted(&timestamp(&row["created"]))
         ));
-        if row["kind"] == "dm" {
+        if let Some(preview) = row["preview"].as_str() {
+            let suffix = if row["truncated"] == true { "…" } else { "" };
+            lines.push(format!(
+                "    {} {}{suffix}",
+                s.muted("│"),
+                clean(&preview.replace(['\n', '\r', '\t', '\u{2028}', '\u{2029}'], " "))
+            ));
+        } else if row["kind"] == "dm" {
             for line in row["body"].as_str().unwrap_or_default().lines() {
                 lines.push(format!("    {} {}", s.muted("│"), clean(line)));
             }
         }
+    }
+    if rows.iter().any(|row| row.get("preview").is_some()) {
+        lines.push(s.muted(
+            "\n  Previews only. Use cstm inbox --id UUID to open and acknowledge a DM.\n  cstm ack UUID marks receipt silently. Use cstm reply UUID TEXT for direct confirmation.",
+        ));
     }
     if let Some(next) = v["next"].as_str() {
         lines.push(format!(

@@ -62,7 +62,9 @@ def adapter_check(api):
     assert "ack" in actions
     for sid in ("one", "two"):
         read_result(bound(sid, tool(action="join", name="lab", alias="worker-" + sid)))
-    message = api(action="send", alias="worker-two", body="wake only two")
+    message = api(
+        action="send", alias="worker-two", body="wake only two" + "가" * 120 + "suffix"
+    )
     assert cli("sync", "lab")["imported"] == 1
     program = Path(os.environ["CSTM_HOME"]) / "example"
     program.write_text(
@@ -95,7 +97,11 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"status": "submi
     delivery = json.loads(line)
     assert delivery["id"] == message["id"] and delivery["method"] == "deliver"
     assert delivery["params"]["session"] == "two"
-    assert "wake only two" in delivery["params"]["text"]
+    prompt = delivery["params"]["text"]
+    assert "wake only two" in prompt and "suffix" not in prompt
+    preview = json.loads(prompt.split("\n", 1)[1])
+    assert preview["truncated"] and "body" not in preview
+    assert api(action="history", alias="worker-two")[0]["acknowledged_at"] is None
     reply = tool(action="reply", id=message["id"], body="got it")
     assert bound("one", reply)["result"]["isError"]
     ack = tool(action="ack", id=message["id"])
@@ -190,18 +196,29 @@ def check(url):
     api(action="join", name="demo", alias="muse")
     post(route, "Bearer " + muse.read_text().strip(), {"action": "events"}, status=400)
     assert post(path, header, tool(action="events"))["result"]["isError"]
-    message = api(action="send", alias="grok", body="hello")
+    body = "한" * 119 + "🚀" + "ending"
+    message = api(action="send", alias="grok", body=body)
     assert message["state"] == "manual"
+    invalid = tool(action="inbox", id=message["id"], limit=1)
+    assert post(path, header, invalid)["result"]["isError"]
+    inbox = read_result(post(path, header, tool(action="inbox")))
+    (short,) = (row for row in inbox if row["id"] == message["id"])
+    assert "body" not in short and short["preview"] == body[:120] and short["truncated"]
+    assert short["acknowledged_at"] is None
+    assert api(action="history", alias="grok")[0]["acknowledged_at"] is None
     (item,) = read_result(post(path, header, tool(action="inbox", id=message["id"])))
-    assert item["body"] == "hello" and item["acknowledged_at"] is None
+    assert item["body"] == body and item["acknowledged_at"] > 0
+    assert item["state"] == "manual" and "preview" not in item
     read_result(post(path, header, tool(action="reply", id=item["id"], body="review")))
     original, reply = api(action="history", alias="grok")
-    assert reply["reply_to"] == item["id"] and original["acknowledged_at"] is None
+    assert reply["reply_to"] == item["id"] and original == item
     ack = read_result(post(path, header, tool(action="ack", id=item["id"])))
     assert (
         api(action="history", alias="grok")[0]["acknowledged_at"]
         == ack["acknowledged_at"]
     )
+    assert api(action="inbox")[-1]["preview"] == "review"
+    assert api(action="inbox", id=reply["id"])[0]["acknowledged_at"] > 0
     accepted = api(action="ack", id=reply["id"])
     assert accepted == api(action="ack", id=reply["id"])
     recent = api(action="history", alias="grok", limit=1, latest=True)
@@ -240,8 +257,13 @@ def check(url):
             == "dot"
         )
         sent = api(action="send", alias="dot", body="for dot")
-        assert read_result(send(tool(action="inbox")))[-1]["body"] == "for dot"
+        row = read_result(send(tool(action="inbox")))[-1]
+        assert (
+            row["preview"] == "for dot" and not row["truncated"] and "body" not in row
+        )
+        assert row["acknowledged_at"] is None
         assert read_result(send(tool(action="ack", id=sent["id"])))["id"] == sent["id"]
+        assert api(action="history", alias="dot")[-1]["acknowledged_at"] > 0
         cli("revoke", "demo", str(grant))
         out, err = child.communicate(json.dumps(tool(action="inbox")) + "\n", timeout=5)
         assert not out and child.returncode != 0 and "revoked" in err
@@ -280,8 +302,10 @@ def check(url):
     assert "error" in hermes("second", action="inbox")
     profile = "primary"
     item = hermes("second", action="inbox")[-1]
-    assert item["body"] == hermes_body
+    assert item["preview"] == hermes_body and "body" not in item
     assert "error" in hermes("first", action="ack", id=item["id"], session="second")
+    opened = hermes("second", action="inbox", id=item["id"])[0]
+    assert opened["body"] == hermes_body and opened["acknowledged_at"] > 0
     assert hermes("second", action="ack", id=item["id"])["id"] == item["id"]
     hermes("second", action="reply", id=item["id"], body="received")
     assert api(action="history", alias="second")[-1]["body"] == "received"
@@ -298,9 +322,11 @@ def check(url):
         sent = api(action="send", alias="third", body="remote manual")
         assert sent["state"] == "manual"
         assert hermes("third", action="inbox")[-1]["id"] == sent["id"]
-        assert hermes("third", action="ack", id=sent["id"])["id"] == sent["id"]
+        assert api(action="history", alias="third")[0]["acknowledged_at"] is None
         hermes("third", action="reply", id=sent["id"], body="remote reply")
-        assert api(action="history", alias="third")[-1]["reply_to"] == sent["id"]
+        original, answer = api(action="history", alias="third")
+        assert original["state"] == "manual" and original["acknowledged_at"] > 0
+        assert answer["reply_to"] == sent["id"]
         adapter_check(api)
         cli("disconnect", "lab")
     print(

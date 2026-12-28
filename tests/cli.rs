@@ -57,7 +57,8 @@ fn membership_boundaries_survive_restart_and_alias_reuse() {
     }
     run(b, &["reply", &id, "received"]);
     let inbox = run(a, &["inbox"]);
-    assert_eq!(inbox[1]["body"], "received");
+    assert_eq!(inbox[1]["preview"], "received");
+    assert!(inbox[1].get("body").is_none());
     assert_eq!(inbox[1]["reply_to"], id);
     run(a, &["remove", "project", "bob"]);
     run(c, &["join", "project", "--as", "bob"]);
@@ -71,7 +72,7 @@ fn membership_boundaries_survive_restart_and_alias_reuse() {
 }
 
 #[test]
-fn only_the_original_recipient_can_explicitly_ack_a_dm() {
+fn only_the_original_recipient_can_open_or_ack_a_dm() {
     let dir = tempfile::tempdir().unwrap();
     let run = |id, args: &[&str]| run(&dir, id, args);
     let (a, b, c) = ("codex:a", "agy:b", "codex:c");
@@ -81,6 +82,10 @@ fn only_the_original_recipient_can_explicitly_ack_a_dm() {
     run(c, &["join", "r", "--as", "c"]);
     let event = &run(b, &["inbox"])[0];
     assert!(event.get("acknowledged_at").is_none());
+    assert_eq!(
+        &run(b, &["inbox", "--id", event["id"].as_str().unwrap()])[0],
+        event
+    );
     assert!(
         !cli(&dir, b, &["ack", event["id"].as_str().unwrap()])
             .status
@@ -90,11 +95,22 @@ fn only_the_original_recipient_can_explicitly_ack_a_dm() {
     let id = sent["id"].as_str().unwrap();
     for sid in [a, c] {
         assert!(!cli(&dir, sid, &["ack", id]).status.success());
+        assert_eq!(run(sid, &["inbox", "--id", id]), serde_json::json!([]));
     }
     let inbox = || run(b, &["inbox", "--id", id]);
-    assert_eq!(inbox()[0].get("acknowledged_at"), Some(&Value::Null));
+    let preview = &run(b, &["inbox"])[1];
+    assert_eq!(preview["preview"], "test");
+    assert_eq!(preview["truncated"], false);
+    assert_eq!(preview.get("acknowledged_at"), Some(&Value::Null));
+    assert!(run(b, &["history", "a"])[0]["acknowledged_at"].is_null());
+    let first = &inbox()[0];
+    assert_eq!(first["body"], "test");
+    assert_eq!(first["state"], "skipped");
+    assert!(first["acknowledged_at"].is_i64());
+    assert!(first.get("preview").is_none());
+    assert_eq!(&run(a, &["history", "b"])[0], first);
     let reply = run(b, &["reply", id, "answer"]);
-    assert!(run(a, &["history", "b"])[0]["acknowledged_at"].is_null());
+    assert_eq!(&run(a, &["history", "b"])[0], first);
     run(b, &["rename", "reader"]);
     let ack = run(b, &["ack", id]);
     assert_eq!(ack["id"], id);
@@ -115,10 +131,53 @@ fn only_the_original_recipient_can_explicitly_ack_a_dm() {
     )
     .unwrap();
     assert_eq!(run(b, &["ack", id])["acknowledged_at"], 123);
+    assert_eq!(inbox()[0]["acknowledged_at"], 123);
     run(b, &["leave"]);
     run(b, &["join", "r", "--as", "reader"]);
     assert!(!cli(&dir, b, &["ack", id]).status.success());
+    assert_eq!(inbox(), serde_json::json!([]));
     assert_eq!(run(b, &["inbox"]), serde_json::json!([]));
+}
+
+#[test]
+fn preview_bounds_and_successful_reply_are_independent_of_opening_a_dm() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = |args: &[&str]| run(&dir, "mock:a", args);
+    let b = |args: &[&str]| run(&dir, "mock:b", args);
+    a(&["create", "r"]);
+    a(&["join", "r", "--as", "a"]);
+    b(&["join", "r", "--as", "b"]);
+    let prefix = format!("{}🚀", "한".repeat(119));
+    let long = format!("{prefix}more text");
+    let first = a(&["send", "b", &prefix]);
+    let second = a(&["send", "b", &long]);
+    let id = second["id"].as_str().unwrap();
+    let rows = b(&["inbox"]);
+    assert_eq!(rows[0]["truncated"], false);
+    assert_eq!(rows[1]["truncated"], true);
+    for row in rows.as_array().unwrap() {
+        assert_eq!(row["preview"], prefix);
+        assert!(row.get("body").is_none());
+        assert_eq!(row["state"], "pending");
+    }
+    assert_eq!(
+        b(&["inbox", "--latest", "--limit", "1"])["items"][0],
+        rows[1]
+    );
+    assert_eq!(b(&["history", "a"])[1]["body"], long);
+    assert!(!cli(&dir, "mock:b", &["reply", id, " "]).status.success());
+    assert_eq!(b(&["inbox"]), rows);
+    let response = b(&["reply", id, "received"]);
+    let history = a(&["history", "b"]);
+    assert_eq!(history[0]["id"], first["id"]);
+    assert!(history[0]["acknowledged_at"].is_null());
+    assert_eq!(history[0]["state"], "pending");
+    assert_eq!(history[1]["state"], "skipped");
+    assert!(history[1]["acknowledged_at"].is_i64());
+    assert_eq!(history[2]["id"], response["id"]);
+    assert_eq!(history[2]["reply_to"], id);
+    assert!(history[2]["acknowledged_at"].is_null());
+    assert_eq!(b(&["inbox", "--id", id])[0], history[1]);
 }
 
 #[test]
@@ -225,7 +284,9 @@ fn human_views_and_json_share_data_but_not_terminal_controls() {
     assert!(!inbox.contains('\x1b'));
     let raw = view(&["inbox", "--json-output"]);
     let rows: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(rows[1]["body"], body);
+    assert_eq!(rows[1]["preview"], body);
+    assert!(rows[1].get("body").is_none());
+    assert!(inbox.contains("Previews only"));
     assert_eq!(rows, run(&dir, "codex:a", &["inbox"]));
     let id = rows[1]["id"].as_str().unwrap();
     assert!(view(&["ack", id]).contains(&format!("Acknowledged #{id}")));
@@ -594,6 +655,16 @@ esac
         .stderr(std::process::Stdio::piped());
     let a = |args: &[&str]| run(&dir, "mock:a", args);
     let b = |args: &[&str]| run(&dir, "agy:b", args);
+    // Observing the worker must not open the DM and cancel its notification.
+    let state_of = |id: &str| {
+        b(&["inbox"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap()["state"]
+            .clone()
+    };
     a(&["create", "trial"]);
     b(&["join", "trial", "--as", "target"]);
     a(&["join", "trial", "--as", "source"]);
@@ -605,7 +676,7 @@ esac
     assert!(notice["injectSteps"].is_array());
     assert!(!listener.output().unwrap().status.success());
     assert_eq!(pre_invocation(&dir, "b", 0), serde_json::json!({}));
-    assert_eq!(b(&["inbox", "--id", &id])[0]["state"], "pending");
+    assert_eq!(state_of(&id), "pending");
     assert_eq!(a(&["inbox", "--id", &id]), serde_json::json!([]));
 
     fn wait_until(mut check: impl FnMut() -> bool) {
@@ -619,7 +690,7 @@ esac
     }
     fs::write(state.join("connected"), "").unwrap();
     let mut child = listener.spawn().unwrap();
-    wait_until(|| b(&["inbox", "--id", &id])[0]["state"] == "submitted");
+    wait_until(|| state_of(&id) == "submitted");
     assert_eq!(b(&["listen", "--status"])["listening"], true);
     assert_eq!(pre_invocation(&dir, "b", 0), serde_json::json!({}));
     assert!(!listener.output().unwrap().status.success());
@@ -640,7 +711,7 @@ esac
         .to_owned();
     wait_until(|| child.try_wait().unwrap().is_some());
     assert!(!child.wait().unwrap().success());
-    assert_eq!(b(&["inbox", "--id", &offline])[0]["state"], "pending");
+    assert_eq!(state_of(&offline), "pending");
     assert_eq!(fs::read_to_string(state.join("notices")).unwrap(), notices);
     assert_eq!(b(&["listen", "--status"])["listening"], false);
 
@@ -691,10 +762,10 @@ esac
     wait_until(|| child.try_wait().unwrap().is_some());
     assert!(child.wait().unwrap().success());
     assert_eq!(fs::read(state.join("notices")).unwrap(), before);
-    assert_eq!(b(&["inbox", "--id", &next])[0]["state"], "pending");
+    assert_eq!(state_of(&next), "pending");
     fs::write(state.join("ambiguous"), "").unwrap();
     assert!(!listener.output().unwrap().status.success());
-    assert_eq!(b(&["inbox", "--id", &next])[0]["state"], "unknown");
+    assert_eq!(state_of(&next), "unknown");
     assert_eq!(b(&["listen", "--status"])["listening"], false);
 }
 

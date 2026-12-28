@@ -14,11 +14,12 @@ Local collaboration under one OS account remains the default. See the [README](R
 
 ### DM acknowledgements (ACK)
 
-The [current source build](README.md#explicit-dm-acknowledgements-ack) supports `cstm ack <UUID>` for explicit confirmation without a separate reply.
+The [current source build](README.md#dm-acknowledgements-ack) records receipt when a recipient opens a DM with `cstm inbox --id UUID`, replies successfully or explicitly runs `cstm ack UUID`. Manual inboxes follow the same rules.
 
 - Only the original receiving membership can acknowledge a DM or reply. Resuming the same session preserves that right. Leaving and rejoining ends it. Membership events are ineligible.
 - The host records the first ACK time (`acknowledged_at`) and keeps it across retries. The sender sees it in `history` and the recipient in `inbox`, including manual inboxes.
-- Reading, replying and harness acceptance never create an ACK. It wakes no session and implies no commitment to perform or complete work. The worker skips unsent notifications and preserves the outcome of any send that has started.
+- Inbox previews, full history and harness acceptance leave the receipt unchanged. A missing ACK does not prove a message is unread. The worker skips unsent notifications and preserves the outcome of any send that has started.
+- An ACK wakes no session and implies no commitment or completion. When the sender needs direct confirmation, use a reply.
 
 ## Sharing one consortium across machines
 

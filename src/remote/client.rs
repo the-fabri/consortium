@@ -370,14 +370,56 @@ impl Route {
         self.member
     }
     pub fn execute(self, db: &mut Connection, cmd: Command) -> Result<Value> {
-        let args = actions::encode(&cmd)?;
+        let mut result = self.call(db, &cmd)?;
+        match cmd {
+            Command::Inbox { id: Some(id), .. } => {
+                let rows = result
+                    .as_array_mut()
+                    .filter(|a| a.len() <= 1)
+                    .context("invalid inbox item")?;
+                if let Some(item) = rows.first_mut() {
+                    ensure!(message::id(&item["id"])? == id, "mismatched inbox item");
+                    if item["kind"] == "dm" {
+                        ensure!(item["body"].is_string(), "missing DM body");
+                        // A lost fetch must not acknowledge an unseen DM. Use
+                        // the original binding for both calls, even on rejoin.
+                        let receipt = self.call(db, &Command::Ack { id })?;
+                        item["acknowledged_at"] = receipt["acknowledged_at"].clone();
+                        if let Some(state) = receipt.get("state") {
+                            item["state"] = state.clone();
+                        }
+                    }
+                }
+            }
+            Command::Inbox { id: None, .. } => ack::mark_pending(db, self.member, &mut result)?,
+            Command::Ack { id } => {
+                return Ok(json!({"id":id,"acknowledged_at":result["acknowledged_at"]}));
+            }
+            _ => (),
+        }
+        Ok(result)
+    }
+
+    fn call(&self, db: &mut Connection, cmd: &Command) -> Result<Value> {
+        let args = actions::encode(cmd)?;
         let mut request =
             json!({"op":"call","handle":self.handle,"harness":self.harness,"args":args});
-        let result = match &cmd {
-            Command::Ack { id } => {
-                request["notification"] = json!(ack::prepare(db, &self.link, self.member, *id)?);
-                self.link.post(&request)
+        let ack_id = ack::target(cmd);
+        if let Some(id) = ack_id {
+            request["notification"] = json!(ack::prepare(db, &self.link, self.member, id)?);
+        }
+        let uncertain = |id| {
+            if matches!(cmd, Command::Reply { .. }) {
+                format!(
+                    "reply may have been sent. Check history before retrying. Use ack {id} to confirm receipt without sending another reply"
+                )
+            } else {
+                format!(
+                    "ACK unconfirmed. Reopen with inbox --id {id} or retry ack {id} if you already saw the DM"
+                )
             }
+        };
+        let result = match cmd {
             Command::Leave => self.link.depart(db, Some(self.member), request),
             Command::Inbox { id: None, page } | Command::History { page, .. }
                 if !page.requested() =>
@@ -395,17 +437,15 @@ impl Route {
             )?,
             "membership changed during remote request"
         );
-        let value = match result {
+        let mut value = match result {
             Err(e) => {
-                if let Command::Ack { id } = cmd {
+                if let Some(id) = ack_id {
                     if e.is::<Rejected>() {
                         ack::undo_attempt(&tx, self.member, id)?;
                         tx.commit()?;
                         return Err(e);
                     }
-                    return Err(e.context(format!(
-                        "ACK unconfirmed; retry ack {id} to resolve this notification"
-                    )));
+                    return Err(e.context(uncertain(id)));
                 }
                 if matches!(cmd, Command::Join { .. }) {
                     let attempts: i64 = tx.query_row(
@@ -439,12 +479,18 @@ impl Route {
             }
             bail!("no remote membership; released the local reservation");
         }
+        if let Some(id) = ack_id {
+            let receipt = if matches!(cmd, Command::Reply { .. }) {
+                value
+                    .as_object_mut()
+                    .and_then(|reply| reply.remove("ack"))
+                    .with_context(|| uncertain(id))?
+            } else {
+                value.clone()
+            };
+            ack::confirm(&tx, self.member, id, &receipt).with_context(|| uncertain(id))?;
+        }
         match cmd {
-            Command::Ack { id } => {
-                ack::confirm(&tx, self.member, id, &value).with_context(|| {
-                    format!("ACK unconfirmed; retry ack {id} to resolve this notification")
-                })?
-            }
             Command::Join { .. } => {
                 ensure!(value["joined"].is_string(), "join was not confirmed");
                 ensure!(value["alias"].is_string(), "missing remote alias");

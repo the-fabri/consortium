@@ -1,16 +1,33 @@
 //! A client owns its notification attempts. The host owns the DM and ACK
 //! time. Freeze just this UUID while the two sides exchange their decisions.
 use super::{client::Link, sync};
-use crate::{message, store};
+use crate::{Command, message, store};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
+
+// Both calls carry the connecting machine's notification snapshot. An
+// inbox open uses the ACK call after the body reaches the client.
+pub(super) fn target(cmd: &Command) -> Option<Uuid> {
+    match cmd {
+        Command::Ack { id } | Command::Reply { id, .. } => Some(*id),
+        _ => None,
+    }
+}
 
 pub(super) fn prepare(db: &mut Connection, link: &Link, member: i64, id: Uuid) -> Result<String> {
     sync::restore_ids(db, link, Some(member))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure!(link.current(&tx)?, "connection changed");
+    ensure!(
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM members WHERE id=? AND active)",
+            [member],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "membership changed before ACK"
+    );
     let key = params![member, id.to_string()];
     tx.execute(
         "UPDATE messages SET state='pending',preparation=NULL,due=0
@@ -97,24 +114,67 @@ pub(super) fn confirm(tx: &Transaction<'_>, member: i64, id: Uuid, reply: &Value
     Ok(())
 }
 
+// An interrupted client can lose its only retry hint. Show unresolved
+// holds only on this machine, in the original recipient's inbox.
+pub(super) fn mark_pending(db: &Connection, member: i64, inbox: &mut Value) -> Result<()> {
+    let mut q = db.prepare(
+        "SELECT uuid FROM acknowledgements
+        WHERE recipient=? AND acknowledged_at IS NULL AND attempts>0",
+    )?;
+    let ids = q
+        .query_map([member], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    let items = if inbox.is_array() {
+        inbox.as_array_mut()
+    } else {
+        inbox.get_mut("items").and_then(Value::as_array_mut)
+    }
+    .context("invalid remote inbox")?;
+    for item in items {
+        // Older hosts may still return bodies on the link.
+        message::preview(item);
+        if item["kind"] == "dm"
+            && item["acknowledged_at"].is_null()
+            && item["id"].as_str().is_some_and(|id| ids.contains(id))
+        {
+            item["ack_pending"] = json!(true);
+        }
+    }
+    Ok(())
+}
+
 // On the host an offered job still looks pending until the client reports
-// its result. An in-flight send will report via normal sync.
-pub(super) fn record(db: &Connection, member: i64, id: Uuid, notification: &Value) -> Result<()> {
+// its result. An in-flight send will report via normal sync. Return the
+// state after applying the snapshot, for the DM opened by this request.
+pub(super) fn record(
+    db: &Connection,
+    member: i64,
+    id: Uuid,
+    notification: &Value,
+) -> Result<Value> {
     let state = notification
         .as_str()
         .context("missing notification snapshot")?;
-    if state == "sending" {
-        return Ok(());
-    }
     ensure!(
-        matches!(state, "skipped" | "submitted" | "unknown" | "rejected"),
+        matches!(
+            state,
+            "skipped" | "submitted" | "unknown" | "rejected" | "sending"
+        ),
         "invalid notification result"
     );
-    db.execute(
-        "UPDATE messages SET state=? WHERE recipient=? AND uuid=? AND offered AND state='pending'",
-        params![state, member, id.to_string()],
+    if state != "sending" {
+        db.execute(
+            "UPDATE messages SET state=? WHERE recipient=? AND uuid=? AND offered AND state='pending'",
+            params![state, member, id.to_string()],
+        )?;
+    }
+    let (at, outcome): (i64, String) = db.query_row(
+        "SELECT acknowledged_at,state FROM messages JOIN acknowledgements USING(recipient,uuid)
+         WHERE recipient=? AND uuid=? AND kind='dm'",
+        params![member, id.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok(())
+    Ok(json!({"id":id,"acknowledged_at":at,"state":outcome}))
 }
 
 // Sync can recover a lost reply for a held job, but cannot create an ACK.

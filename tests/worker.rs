@@ -62,7 +62,8 @@ async fn deliver(scenario: Scenario) {
     run(sender, &["create", "demo"]);
     run(sender, &["join", "demo", "--as", "sender"]);
     run(target, &["join", "demo", "--as", "target"]);
-    run(sender, &["send", "target", "review this"]);
+    let body = format!("review this {}hidden suffix", "가".repeat(120));
+    run(sender, &["send", "target", &body]);
     let start = || {
         tokio::process::Command::from(command(target))
             .args(["daemon", "run"])
@@ -115,11 +116,16 @@ async fn deliver(scenario: Scenario) {
                     let p = &data["params"];
                     assert_eq!(p["threadId"], "abc");
                     assert_eq!(p["input"], json!([]));
-                    assert!(
-                        p["toolOutput"]["output"]
-                            .as_str()
-                            .unwrap()
-                            .contains("review this")
+                    let prompt = p["toolOutput"]["output"].as_str().unwrap();
+                    assert!(prompt.contains("review this") && prompt.contains("inbox --id"));
+                    assert!(!prompt.contains("hidden suffix"));
+                    let payload: Value =
+                        serde_json::from_str(prompt.split_once('\n').unwrap().1).unwrap();
+                    assert_eq!(payload["truncated"], true);
+                    assert!(payload.get("body").is_none());
+                    assert_eq!(
+                        run(sender, &["history", "target"])[0]["acknowledged_at"],
+                        Value::Null
                     );
                     if let Scenario::Error(code, progress, _) = scenario {
                         if progress {

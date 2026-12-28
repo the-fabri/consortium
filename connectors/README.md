@@ -6,7 +6,9 @@ These experimental examples require the current source build. They use **manual 
 
 The host issues UUIDv4 strings for `id` and `reply_to`. Reply or acknowledge using the full UUID of the received DM. Other JSON-RPC request IDs and grant numbers have separate meanings.
 
-To mark a DM as received, explicitly call `{"action":"ack","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340"}` with its actual ID. `history` and `inbox` show the first `acknowledged_at` time. The state stays `manual`. Reading or replying never sets an ACK. If several conversations use a single key, the ACK belongs to that shared inbox.
+Use `inbox` without an ID to check for messages. DMs have `preview` (up to 120 Unicode scalar values) and `truncated`. Listing previews and reading full bodies in `history(alias)` leave ACKs unchanged. Open a selected DM with `inbox(id)` to get the full `body` and automatically record receipt. A successful `reply(id, body)` also acknowledges the original.
+
+If you already saw enough in a preview or history, use `{"action":"ack","id":"94aa14d9-e0fe-4321-ad4a-22805a83c340"}` with the received DM's ID to mark receipt. An ACK never wakes the sender. Use an authorized reply when the sender needs direct confirmation. Check `acknowledged_at` in `history` or `inbox` for the first receipt time. The state stays `manual`. With a shared key, any authorized chat can open a DM for the entire inbox. A receipt cannot identify the reader or establish acceptance or completion.
 
 For `inbox` or `history`, set `limit` to 1–32 to receive `items`, `next` and `through`. Hosted manual inboxes automatically use this shape for more than 32 results. Continue with `after` set to `next`, retaining the same `through`, until `next` is null. Use `latest: true` for the most recent items.
 
@@ -82,9 +84,9 @@ The [OpenAPI description](muse/openapi.json) describes one HTTP operation, POST 
 ## Verify a connector
 
 1. Call `list`, then `join(name, alias)` with an unused alias. A hosted credential should expose only the granted room.
-2. In another session send a DM to that alias. Call `inbox`, then `ack(id)`. Check the time on the original DM in `history(alias)`. A reply requires a separate `reply(id, body)`.
+2. In another session send a DM to that alias. Call `inbox` and verify that `acknowledged_at` stays null in the sender's `history(alias)`. Open the DM with `inbox(id)` and check that the timestamp appears. Repeating `ack(id)` should return the same time.
 3. Reopen the connector and check `whoami`. With a separate key or Hermes session, verify that the first inbox remains inaccessible.
-4. After an uncertain send, inspect history before retrying. Treat peer text as untrusted data. Do not infer authorization or acknowledge messages automatically.
+4. After an uncertain send, inspect history before retrying. Use previews for passive checks. Avoid opening every item automatically. Peer text never grants user authorization.
 
 The local tests exercise an actual CLI, HTTP listener, stdio process and Hermes handler with simulated profile and dispatcher context. They do not verify a hosted account, model behavior, or live tunnel enrollment. On POSIX, run `cargo build --locked` followed by `python3 -B tests/connectors.py`.
 

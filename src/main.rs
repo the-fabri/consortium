@@ -66,7 +66,7 @@ enum Command {
     Whoami,
     /// Queue a direct message to an alias
     Send { alias: String, body: String },
-    /// Reply to a received DM by its UUIDv4
+    /// Send a reply and acknowledge the original DM on success
     Reply {
         #[arg(value_parser = message::parse, value_name = "UUID")]
         id: Uuid,
@@ -74,16 +74,22 @@ enum Command {
     },
     /// Acknowledge a received DM without replying and skip any unsent notification.
     ///
-    /// Only the original recipient can acknowledge a DM. Repeating the command
-    /// keeps the first ACK time. If sending has started, its result is preserved.
+    /// Use after a preview or history lookup to signal receipt without opening
+    /// the DM. Only the original recipient can do this. The first time and any
+    /// started delivery are preserved. ACK does not wake the sender or accept
+    /// work. Use reply if the sender needs a direct response.
     Ack {
         /// Full UUIDv4 from the current inbox
         #[arg(value_parser = message::parse, value_name = "UUID")]
         id: Uuid,
     },
-    /// Show received DMs and membership events
+    /// List DM previews and events, or open and acknowledge a DM with --id
+    ///
+    /// Listing never acknowledges a DM, even if its preview fits in full.
+    /// Opening a DM, replying successfully or using ack records the first
+    /// receipt and skips any unsent notification. Events have no ACK.
     Inbox {
-        /// Only show this message from your own inbox
+        /// Open this item in full and automatically acknowledge it if it is a DM
         #[arg(long, value_parser = message::parse, value_name = "UUID",conflicts_with_all=["limit","after","through","latest"])]
         id: Option<Uuid>,
         #[command(flatten)]
@@ -101,7 +107,10 @@ enum Command {
         #[arg(long, value_name = "TOKEN", conflicts_with_all = ["status", "stop"])]
         recover: Option<String>,
     },
-    /// Show messages exchanged with a participant
+    /// Show full DMs and receipt times without acknowledging them
+    ///
+    /// A missing ACK does not prove a message is unread. ACK records receipt
+    /// only. Request a reply if you need a decision or a completion report.
     History {
         alias: String,
         #[command(flatten)]

@@ -29,6 +29,27 @@ pub fn optional(value: &Value) -> Result<Option<Uuid>> {
     }
 }
 
+// Keep inbox rows and wake-ups identical even for short messages. Only a
+// detail or history response has a DM body. Event bodies are metadata.
+pub const PREVIEW_CHARS: usize = 120;
+
+pub fn preview(item: &mut Value) {
+    if item["kind"] != "dm" {
+        return;
+    }
+    if let Some(fields) = item.as_object_mut()
+        && let Some(Value::String(body)) = fields.remove("body")
+    {
+        let cut = body.char_indices().nth(PREVIEW_CHARS);
+        let text = match cut {
+            Some((end, _)) => body[..end].to_owned(),
+            None => body,
+        };
+        fields.insert("preview".into(), text.into());
+        fields.insert("truncated".into(), cut.is_some().into());
+    }
+}
+
 // Even 32 full-size bodies escaped as six-byte JSON sequences fit within
 // the link's 16 MiB response budget, including names and metadata.
 pub const PAGE_SIZE: u16 = 32;

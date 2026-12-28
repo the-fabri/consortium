@@ -206,7 +206,9 @@ fn mcp_binds_each_call_to_its_thread_and_excludes_admin_actions() {
     let read = |i: usize| {
         serde_json::from_str::<Value>(rows[i]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
-    assert_eq!(read(4)[0]["body"], "hello");
+    assert_eq!(read(4)[0]["preview"], "hello");
+    assert!(read(4)[0].get("body").is_none());
+    assert!(read(4)[0]["acknowledged_at"].is_null());
     assert_eq!(rows[5]["isError"], true);
     assert_eq!(rows[6]["isError"], true);
     assert_eq!(read(7)["session"], "codex:a");
