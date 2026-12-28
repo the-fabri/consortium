@@ -2,7 +2,7 @@
 
 **English** · [한국어](sharing.ko.md) · [Connectors](../connectors/README.md)
 
-Sharing is experimental in v0.3.0 and is off by default. [Install the same version of cstm](../README.md#install-the-cli) on both machines, including the workers. Check `cstm --version` and `cstm share --help` before proceeding.
+Sharing is experimental and is off by default. [Install the same version of cstm](../README.md#install-the-cli) on both machines, including the workers. Check `cstm --version` and `cstm share --help` before proceeding.
 
 **Upgrading a previous source build.** Follow the [backup procedure](../README.md#updates-and-removal) and update both ends together. Even an older host with UUID support can lack the operation that confirms cancellation of outstanding departures. The client keeps delivery paused in that case. The HTTP route remains `/v2/link`. If upgrading from `/v1/link`, the first database migration updates stored addresses. Update the proxy route as well. Run `cstm sync lab` on the client with the registered local name to reconcile outstanding deliveries before restarting workers.
 
