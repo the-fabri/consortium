@@ -37,6 +37,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 debug = 0
 incremental = false
 
+[target.'cfg(target_os = "linux")'.dependencies]
+shlex = "2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

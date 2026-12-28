@@ -336,7 +336,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Sync { name } => remote::sync(&name)?,
         Command::Setup { harness, service } => setup::apply(harness, service).await?,
         Command::Doctor => setup::doctor().await?,
-        Command::Uninstall => setup::uninstall()?,
+        Command::Uninstall => setup::uninstall().await?,
         Command::Adapter {
             harness,
             executable,

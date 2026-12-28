@@ -294,7 +294,9 @@ pub async fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
     }
     #[cfg(target_os = "linux")]
     let service_plan = if service {
-        Some(systemd::plan(&paths, &state).await?)
+        let plan = systemd::plan(&paths, &state).await?;
+        plan.install(&paths, &manifest, &mut state)?;
+        Some(plan)
     } else {
         None
     };
@@ -327,7 +329,7 @@ pub async fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
     }
     #[cfg(target_os = "linux")]
     if let Some(plan) = service_plan {
-        plan.enable(&paths, &manifest, &mut state).await?;
+        plan.enable(&paths).await.context("Service files are registered. Run cstm doctor to inspect the service or cstm uninstall to remove the registration")?;
     }
     // Only an explicit, validated setup in the original profile may bind
     // pathless records from an older installer. Never adopt unrecorded files.
@@ -341,7 +343,7 @@ pub async fn apply(harness: Option<Harness>, service: bool) -> Result<Value> {
     )
 }
 
-pub fn uninstall() -> Result<Value> {
+pub async fn uninstall() -> Result<Value> {
     let paths = Paths::get()?;
     let (_lock, manifest, mut state) = managed()?;
     let mut removed = Vec::new();
@@ -406,7 +408,7 @@ pub fn uninstall() -> Result<Value> {
         }
         let changed = match key {
             #[cfg(target_os = "linux")]
-            "unit" => systemd::remove(&paths, &state[key])?,
+            "unit" => systemd::remove(&paths, &state[key]).await?,
             #[cfg(not(target_os = "linux"))]
             "unit" => true,
             "claude_hooks" => claude::remove_hooks(&paths, &state[key])?,
@@ -511,6 +513,7 @@ pub async fn doctor() -> Result<Value> {
         "skill":read(&p.skill)?.as_deref()==Some(SKILL),
         "daemon_reachable":daemon_error.is_none(),"daemon_error":daemon_error,"systemd":service,
         "daemon_version":worker.version,"daemon_binary_matches":worker.binary_matches,"daemon_auto_update":worker.auto_update,
+        "daemon_auto_update_error":worker.auto_update_error,
         "codex":{"version":version("codex"),"mcp":mcp(&codex::profile()?).ok().flatten().is_some_and(|v|matches_mcp(&v,&p.exe)),"socket_reachable":socket_error.is_none(),"socket_error":socket_error,"worker_matches":worker.target_matches},
         "agy":{"version":version("agy"),"hooks":hooks}
     }))

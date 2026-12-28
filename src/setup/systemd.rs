@@ -42,14 +42,51 @@ fn systemctl(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-// A unit elsewhere in the search path or a drop-in can change ExecStart.
-// Check the manager's view as well as the install record on disk.
+// A distribution may apply defaults to every service. Only accept simple,
+// inspectable settings that leave the command, profile and restart contract
+// intact. Never adopt a cstm.service.d override or guess at continuations.
+fn shared_defaults(path: &str) -> bool {
+    let path = Path::new(path);
+    if !path.is_absolute() || !path.parent().is_some_and(|p| p.ends_with("service.d")) {
+        return false;
+    }
+    let Ok(Some(text)) = read(path) else {
+        return false;
+    };
+    text.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty()
+            || line.starts_with(['#', ';'])
+            || line == "[Service]"
+            || (!line.ends_with('\\')
+                && line.split_once('=').is_some_and(|(key, _)| {
+                    matches!(
+                        key.trim(),
+                        "TimeoutStartFailureMode"
+                            | "TimeoutStopFailureMode"
+                            | "TimeoutAbortSec"
+                            | "TimeoutStartSec"
+                            | "TimeoutStopSec"
+                            | "TimeoutSec"
+                            | "CPUAccounting"
+                            | "MemoryAccounting"
+                            | "IOAccounting"
+                            | "IPAccounting"
+                            | "TasksAccounting"
+                    )
+                }))
+    })
+}
+
+// Check the manager's view as well as the install record on disk, including
+// before uninstalling. A name alone cannot identify the unit to stop.
 fn loaded_pid(paths: &Paths) -> Result<u32> {
     let info = systemctl(&[
         "show",
         UNIT,
         "-p",
-        "LoadState,FragmentPath,DropInPaths,MainPID",
+        "LoadState,FragmentPath,DropInPaths,MainPID,NeedDaemonReload",
+        "--all",
     ])?;
     let property = |key| {
         info.lines().find_map(|line| {
@@ -62,8 +99,11 @@ fn loaded_pid(paths: &Paths) -> Result<u32> {
         property("LoadState") == Some("loaded")
             && property("FragmentPath").and_then(|s| fs::canonicalize(s).ok())
                 == Some(paths.unit.canonicalize()?)
-            && property("DropInPaths").unwrap_or_default().is_empty(),
-        "cstm.service is overridden or loaded from another location. Inspect it before changing it"
+            && property("NeedDaemonReload") != Some("yes")
+            // systemctl quotes and escapes individual entries of a string array.
+            && property("DropInPaths").and_then(shlex::split)
+                .is_some_and(|paths| paths.iter().all(|path| shared_defaults(path))),
+        "cstm.service is overridden, out of date or loaded from another location. Inspect it with systemctl --user cat cstm.service"
     );
     Ok(property("MainPID")
         .context("missing service PID")?
@@ -142,31 +182,60 @@ pub(super) async fn plan(paths: &Paths, state: &Value) -> Result<Plan> {
 }
 
 impl Plan {
-    pub(super) async fn enable(
-        self,
-        paths: &Paths,
-        manifest: &Path,
-        state: &mut Value,
-    ) -> Result<()> {
-        if self.previous.as_ref() != Some(&self.unit) {
-            write(&paths.unit, self.previous.as_deref(), &self.unit)?;
-            state["unit"] = json!(self.unit);
-            paths.save_file(manifest, state, "unit")?;
-        }
-        systemctl(&["daemon-reload"])?;
+    fn verify(&self, paths: &Paths) -> Result<()> {
         ensure!(
             read(&paths.unit)?.as_ref() == Some(&self.unit) && loaded_pid(paths)? == self.pid,
             "cstm.service changed during setup. Run cstm doctor"
         );
+        Ok(())
+    }
+
+    // A fresh unit's drop-ins only become visible after daemon-reload. Check
+    // them before changing integrations or committing the installation record.
+    pub(super) fn install(&self, paths: &Paths, manifest: &Path, state: &mut Value) -> Result<()> {
+        let changed = self.previous.as_ref() != Some(&self.unit);
+        if changed {
+            write(&paths.unit, self.previous.as_deref(), &self.unit)?;
+        }
+        let result = (|| {
+            systemctl(&["daemon-reload"])?;
+            self.verify(paths)?;
+            if changed {
+                state["unit"] = json!(self.unit);
+                paths.save_file(manifest, state, "unit")?;
+            }
+            Ok(())
+        })();
+        if changed && let Err(error) = &result {
+            self.restore(paths).with_context(|| {
+                format!("{error:#}. Could not restore cstm.service. Inspect it before retrying")
+            })?;
+        }
+        result
+    }
+
+    fn restore(&self, paths: &Paths) -> Result<()> {
+        if let Some(original) = &self.previous {
+            write(&paths.unit, Some(&self.unit), original)?;
+        } else {
+            ensure!(
+                read(&paths.unit)?.as_ref() == Some(&self.unit),
+                "kept a concurrent edit"
+            );
+            fs::remove_file(&paths.unit)?;
+        }
+        systemctl(&["daemon-reload"])?;
+        Ok(())
+    }
+
+    pub(super) async fn enable(self, paths: &Paths) -> Result<()> {
+        self.verify(paths)?;
         if self.pid == 0 {
             systemctl(&["enable", "--now", UNIT])?;
         } else {
             systemctl(&["enable", UNIT])?;
             if self.restart {
-                ensure!(
-                    loaded_pid(paths)? == self.pid,
-                    "service changed before restart"
-                );
+                self.verify(paths)?;
                 systemctl(&["try-restart", UNIT])?;
             }
         }
@@ -201,17 +270,33 @@ impl Plan {
     }
 }
 
-pub(super) fn remove(paths: &Paths, unit: &Value) -> Result<bool> {
-    match read(&paths.unit)? {
-        None => Ok(false),
-        Some(text) if *unit == text => {
-            systemctl(&["disable", "--now", UNIT])?;
-            fs::remove_file(&paths.unit)?;
-            systemctl(&["daemon-reload"])?;
-            Ok(false)
-        }
-        _ => Ok(true),
+pub(super) async fn remove(paths: &Paths, unit: &Value) -> Result<bool> {
+    let Some(text) = read(&paths.unit)? else {
+        return Ok(false);
+    };
+    if *unit != text {
+        return Ok(true);
     }
+    let Ok(pid) = loaded_pid(paths) else {
+        return Ok(true);
+    };
+    if pid != 0 {
+        let peer = timeout(
+            Duration::from_secs(2),
+            platform::daemon_peer(&state_path()?),
+        )
+        .await;
+        if !matches!(peer, Ok(Ok(Some(peer))) if peer.pid == Some(pid)) {
+            return Ok(true);
+        }
+    }
+    systemctl(&["disable", "--now", UNIT])?;
+    if read(&paths.unit)?.as_ref() != Some(&text) {
+        return Ok(true);
+    }
+    fs::remove_file(&paths.unit)?;
+    systemctl(&["daemon-reload"])?;
+    Ok(false)
 }
 
 pub(super) fn status(paths: &Paths, dir: &Path, pid: Option<u32>) -> Value {

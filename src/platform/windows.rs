@@ -136,34 +136,37 @@ fn clear_stop(path: &Path) -> io::Result<()> {
     }
 }
 
-pub struct Shutdown {
+pub struct Control {
     ready: fs::File,
     stop: PathBuf,
 }
 
-impl Shutdown {
-    pub async fn finish(self, lock: fs::File) -> Result<std::process::ExitCode> {
+impl Control {
+    pub fn bind(dir: &Path) -> Result<Self> {
+        let stop = dir.join("daemon.stop");
+        clear_stop(&stop)?;
+        let ready = fs::File::create(dir.join("daemon.ready"))?;
+        ready.try_lock()?;
+        Ok(Self { ready, stop })
+    }
+
+    pub async fn wait_for_stop(&mut self) -> Result<()> {
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => return Ok(()),
+                _ = sleep(Duration::from_millis(100)) => if self.stop.try_exists()? { return Ok(()); }
+            }
+        }
+    }
+
+    pub async fn finish(self, lock: fs::File) -> Result<()> {
         if self.stop.try_exists()? {
             fs::rename(&self.stop, self.stop.with_file_name("daemon.stopped"))?;
         }
         drop(lock);
         drop(self.ready);
-        Ok(std::process::ExitCode::SUCCESS)
+        Ok(())
     }
-}
-
-pub async fn shutdown(dir: &Path) -> Result<Shutdown> {
-    let stop = dir.join("daemon.stop");
-    clear_stop(&stop)?;
-    let ready = fs::File::create(dir.join("daemon.ready"))?;
-    ready.try_lock()?;
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            _ = sleep(Duration::from_millis(100)) => if stop.try_exists()? { break; }
-        }
-    }
-    Ok(Shutdown { ready, stop })
 }
 
 pub async fn stop(dir: &Path) -> Result<()> {

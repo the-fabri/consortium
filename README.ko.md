@@ -110,13 +110,13 @@ cstm reply 94aa14d9-e0fe-4321-ad4a-22805a83c340 'src/store.rs를 확인해 주�
 
 업데이트 전에 [릴리스 노트](https://github.com/the-fabri/consortium/releases)에서 해당 버전에 필요한 절차를 확인하세요. DB를 백업할 때는 데몬과 공유 서버, MCP 프로세스, 어댑터를 모두 중지한 뒤 상태 디렉터리를 비공개 위치에 복사하세요. [원격 공유](docs/sharing.ko.md)를 사용하는 경우 양쪽 머신의 실행 파일과 데몬을 같은 버전으로 유지하세요.
 
-- **Linux 사용자 서비스**에서 자동 전환이 활성화돼 있으면 `brew upgrade cstm`만 실행해도 데몬이 갱신됩니다. 데몬은 등록한 경로(Homebrew의 경우 `opt` 경로)에서 새 실행 파일이 동작하는지 확인하고 진행 중인 전달과 동기화를 마칩니다. systemd가 새 데몬을 시작하기까지 몇 초가 걸릴 수 있습니다. 중지한 서비스는 그대로 유지됩니다.
+- **Linux 사용자 서비스**에서 자동 전환이 활성화돼 있으면 `brew upgrade cstm`만 실행해도 데몬이 갱신됩니다. 데몬은 등록한 경로(Homebrew의 경우 `opt` 경로)에서 새 실행 파일을 확인하고, 진행 중인 전달과 동기화를 마친 뒤 같은 파일을 다시 확인합니다. 파일이 또 바뀌었거나 실행할 수 없으면 기존 데몬이 전달과 감시를 재개합니다. 전환을 준비하는 동안 중지를 요청하면 재시작을 취소합니다. systemd가 새 데몬을 시작하기까지 몇 초가 걸릴 수 있습니다. 중지한 서비스는 그대로 유지됩니다.
 - **수동 데몬**은 업데이트 전에 `cstm daemon stop`으로 종료하고 업데이트 후에 `cstm daemon start`로 시작하세요. Homebrew에서는 `brew upgrade cstm`을 실행합니다. cargo-binstall은 설치 명령을 다시 실행하고, 소스 빌드는 `--tag`에 새 태그를 지정합니다. 직접 내려받았다면 같은 경로의 실행 파일을 교체하세요.
 - **하네스 연동**은 데몬과 별도로 갱신합니다. 스킬이나 훅이 변경됐다면 사용하는 하네스에 맞게 `cstm setup`을 다시 실행하세요. 기존 세션에서 새 MCP 프로세스를 사용하려면 세션을 다시 여세요.
 
 일반 터미널에서 `cstm doctor`를 실행해 설치 상태와 연결을 확인하세요. 이 명령은 설정을 바꾸지 않습니다. 샌드박스가 소켓 접근을 차단하면 실행 중인 데몬에도 연결할 수 없다고 표시합니다.
 
-JSON 출력에서 `daemon_version`은 데몬 버전, `daemon_binary_matches`는 CLI와 실행 파일이 일치하는지, `daemon_auto_update`는 데몬이 파일 교체를 감지하는지를 나타냅니다. `codex.worker_matches`는 Codex 연결 설정을 별도로 비교합니다. 버전이나 비교 결과가 `null`이면 해당 정보를 확인할 수 없다는 뜻입니다.
+JSON 출력에서 `daemon_version`은 데몬 버전, `daemon_binary_matches`는 CLI와 실행 파일이 일치하는지, `daemon_auto_update`는 데몬이 파일 교체를 감지하는지를 나타냅니다. 데몬이 실행 경로를 확인할 수 없으면 메시지 전달을 계속하면서 자동 전환을 보류한 이유를 `daemon_auto_update_error`에 표시합니다. 이때는 `systemctl --user cat cstm.service`로 실행 명령과 환경 변수를 확인하세요. `codex.worker_matches`는 Codex 연결 설정을 별도로 비교합니다. 버전이나 비교 결과가 `null`이면 해당 정보를 확인할 수 없다는 뜻입니다.
 
 ### 등록 해제와 삭제
 
@@ -125,6 +125,7 @@ JSON 출력에서 `daemon_version`은 데몬 버전, `daemon_binary_matches`는 
 - 공통 스킬은 `~/.agents/skills/consortium/SKILL.md`에 설치합니다. `cstm install`은 스킬만 복사합니다. 버전 관리와 제거가 필요하면 처음부터 `setup`으로 설치하세요.
 - `setup`은 바이너리의 절대 경로를 사용합니다. 경로를 옮기려면 기존 위치에서 등록을 해제한 뒤 새 위치에서 설정하세요. 관리 기록은 상태 디렉터리의 `setup.json`에 저장합니다.
 - `uninstall`은 설치 경로와 기록된 내용이 모두 일치할 때만 관리 항목을 제거합니다. 다른 홈에 있는 파일과 경로를 기록하지 않은 예전 항목은 보존합니다. 기록에 경로가 없으면 원래 홈과 프로필에서 해당 하네스의 `setup`을 다시 실행한 뒤 제거하세요.
+- Linux에서 systemd가 불러온 서비스나 실행 중인 데몬이 등록 기록과 일치하는지 확인할 수 없으면 `cstm uninstall`은 등록을 유지하고 `preserved_modified`에 `unit`을 표시합니다. 실행 파일을 삭제하기 전에 `systemctl --user status cstm.service`로 서비스를 확인하세요.
 - 설치 방법을 바꾸거나 CLI를 제거하려면 설치했던 계정과 환경에서 **먼저** `cstm uninstall`을 실행합니다. 설치 기록과 일치하는 사용자 서비스, MCP, 훅, 스킬만 등록 해제합니다. 사용자가 수정한 항목은 그대로 두고 목록에 표시합니다. JSON 출력에서는 `preserved_modified`에 해당 목록이 담깁니다. 수동 데몬은 `cstm daemon stop`으로 종료합니다. 이후 `brew uninstall cstm` 또는 `cargo uninstall cstm`을 실행하거나 직접 내려받은 파일을 삭제하세요. 이전에 Cargo로 `~/.local`에 설치했다면 `cargo uninstall --root "$HOME/.local" cstm`을 사용합니다. DB와 메시지는 남습니다.
 
 새 명령마다 별도의 프로세스로 실행해도 세션 식별자가 같으면 기존 참여 관계가 유지됩니다. `--session 하네스:ID`, `CSTM_SESSION`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` 순서로 식별자를 선택합니다. 자동 식별을 사용하려면 하네스가 실행하는 셸에서 호출하세요.

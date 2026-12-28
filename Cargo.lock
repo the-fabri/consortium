@@ -300,6 +300,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "sha2",
+ "shlex",
  "tempfile",
  "time",
  "tokio",

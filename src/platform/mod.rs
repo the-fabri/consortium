@@ -1,5 +1,4 @@
 //! Per-user storage and local worker control. No harness-specific delivery here.
-#[cfg(target_os = "linux")]
 pub mod managed;
 #[cfg(unix)]
 mod unix;

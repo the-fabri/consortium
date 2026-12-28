@@ -6,7 +6,7 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::Command,
     time::Duration,
 };
 use tokio::{
@@ -92,50 +92,46 @@ pub async fn stop(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub struct Shutdown {
+pub struct Control {
     listener: UnixListener,
     path: PathBuf,
+    term: tokio::signal::unix::Signal,
     client: Option<UnixStream>,
-    exit: ExitCode,
 }
 
-pub async fn shutdown(dir: &Path) -> Result<Shutdown> {
-    let path = dir.join("control.sock");
-    if path.exists() {
-        fs::remove_file(&path)?;
+impl Control {
+    pub fn bind(dir: &Path) -> Result<Self> {
+        let path = dir.join("control.sock");
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        Ok(Self {
+            listener: UnixListener::bind(&path)?,
+            path,
+            term: signal(SignalKind::terminate())?,
+            client: None,
+        })
     }
-    let listener = UnixListener::bind(&path)?;
-    let mut term = signal(SignalKind::terminate())?;
-    #[cfg(target_os = "linux")]
-    let replacement = super::managed::replacement();
-    #[cfg(not(target_os = "linux"))]
-    let replacement = std::future::pending::<ExitCode>();
-    tokio::pin!(replacement);
-    // Keep the stop connection open until the socket is gone.
-    let (client, exit) = loop {
-        tokio::select! {
-            biased;
-            _ = term.recv() => break (None, ExitCode::SUCCESS),
-            _ = tokio::signal::ctrl_c() => break (None, ExitCode::SUCCESS),
-            conn = listener.accept() => {
-                let (mut stream, _) = conn?;
-                if matches!(timeout(Duration::from_secs(1), stream.read_u8()).await, Ok(Ok(b'q'))) {
-                    break (Some(stream), ExitCode::SUCCESS);
+
+    pub async fn wait_for_stop(&mut self) -> Result<()> {
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.term.recv() => return Ok(()),
+                _ = tokio::signal::ctrl_c() => return Ok(()),
+                conn = self.listener.accept() => {
+                    let (mut stream, _) = conn?;
+                    if matches!(timeout(Duration::from_secs(1), stream.read_u8()).await, Ok(Ok(b'q'))) {
+                        // Keep the stop connection open until the socket is gone.
+                        self.client = Some(stream);
+                        return Ok(());
+                    }
                 }
             }
-            code = &mut replacement => break (None, code),
         }
-    };
-    Ok(Shutdown {
-        listener,
-        path,
-        client,
-        exit,
-    })
-}
+    }
 
-impl Shutdown {
-    pub async fn finish(self, lock: fs::File) -> Result<ExitCode> {
+    pub async fn finish(self, lock: fs::File) -> Result<()> {
         drop(self.listener);
         if let Err(e) = fs::remove_file(self.path)
             && e.kind() != io::ErrorKind::NotFound
@@ -147,6 +143,6 @@ impl Shutdown {
             // A disconnected caller cannot undo a successful shutdown.
             let _ = client.write_all(b"+").await;
         }
-        Ok(self.exit)
+        Ok(())
     }
 }

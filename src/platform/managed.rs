@@ -1,11 +1,10 @@
-//! A running systemd user service follows the stable ExecStart path. The
-//! service manager (never a second daemon spawned here) owns the restart.
-use super::{current_binary, executable_id};
+//! A running systemd user service follows the stable ExecStart path.
+//! Only the service manager starts a new daemon.
+use super::executable_id;
 use std::{
-    env,
     future::pending,
     path::{Path, PathBuf},
-    process::{ExitCode, Stdio},
+    process::Stdio,
     time::Duration,
 };
 use tokio::{
@@ -13,67 +12,127 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+#[cfg(target_os = "linux")]
 pub const EXECUTABLE: &str = "CSTM_SERVICE_EXECUTABLE";
 pub const REPLACED: u8 = 75;
 
-pub fn executable() -> Option<PathBuf> {
-    let path = PathBuf::from(env::var_os(EXECUTABLE)?);
-    // systemd >= 248 identifies its direct child. Older managers set the
-    // invocation ID only. Never infer management from a Homebrew path alone.
-    let managed = match env::var_os("SYSTEMD_EXEC_PID") {
-        Some(pid) => pid.to_str()?.parse::<u32>().ok()? == std::process::id(),
-        None => env::var_os("INVOCATION_ID").is_some(),
-    };
-    (managed && path.is_absolute()).then_some(path)
+/// Establish the baseline once, before announcing readiness. An override can
+/// change ExecStart without clearing the environment from the original unit.
+#[derive(Default)]
+pub struct Monitor {
+    baseline: Option<(PathBuf, String)>,
+    pub warning: Option<&'static str>,
 }
 
-async fn runnable(path: &Path) -> bool {
-    let mut command = Command::new(path);
-    command
-        .arg("--version")
-        .env_clear()
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    matches!(timeout(Duration::from_secs(3), command.output()).await,
-        Ok(Ok(output)) if output.status.success() && output.stdout.starts_with(b"cstm "))
-}
+impl Monitor {
+    #[cfg(not(target_os = "linux"))]
+    pub fn detect() -> Self {
+        Self::default()
+    }
 
-pub async fn replacement() -> ExitCode {
-    let (Some(path), Ok(running)) = (executable(), current_binary()) else {
-        return pending().await;
-    };
-    let mut failed: Option<(String, Instant)> = None;
-    loop {
-        sleep(Duration::from_secs(2)).await;
-        let Ok(candidate) = executable_id(&path) else {
-            continue;
+    #[cfg(target_os = "linux")]
+    pub fn detect() -> Self {
+        use std::env;
+        let Some(path) = env::var_os(EXECUTABLE).map(PathBuf::from) else {
+            return Self::default();
         };
-        if candidate == running {
-            continue;
+        // systemd >= 248 identifies its direct child. Older managers set the
+        // invocation ID only. Never infer management from a Homebrew path.
+        let direct = match env::var_os("SYSTEMD_EXEC_PID") {
+            Some(pid) => pid.to_str().and_then(|s| s.parse().ok()) == Some(std::process::id()),
+            None => env::var_os("INVOCATION_ID").is_some_and(|s| !s.is_empty()),
+        };
+        if !direct {
+            return Self::default();
         }
-        // A broken installation should not start a process on every poll.
-        // A different replacement can still be picked up immediately.
-        if failed
-            .as_ref()
-            .is_some_and(|(id, at)| *id == candidate && at.elapsed() < Duration::from_secs(60))
+        // Compare the launch name as well as the file. A pinned keg and opt
+        // may refer to the same inode today but diverge on the next upgrade.
+        if path.is_absolute()
+            && env::args_os().next().as_deref() == Some(path.as_os_str())
+            && let Ok(running) = super::current_binary()
+            && executable_id(&path).is_ok_and(|id| id == running)
         {
-            continue;
-        }
-        // The opt link can disappear or move more than once during an upgrade.
-        // Keep serving until the same replacement is stable and can start.
-        sleep(Duration::from_secs(2)).await;
-        if executable_id(&path).ok().as_ref() != Some(&candidate) {
-            continue;
-        }
-        if !runnable(&path).await {
-            if failed.as_ref().is_none_or(|(id, _)| *id != candidate) {
-                eprintln!("cstm: replacement failed the version check, keeping the current worker");
+            Self {
+                baseline: Some((path, running)),
+                warning: None,
             }
-            failed = Some((candidate, Instant::now()));
-        } else if executable_id(&path).ok().as_ref() == Some(&candidate) {
-            eprintln!("cstm: executable replaced, finishing active work before restart");
-            return ExitCode::from(REPLACED);
+        } else {
+            Self {
+                baseline: None,
+                warning: Some(
+                    "Cannot verify the service launch path. Automatic updates are paused.",
+                ),
+            }
         }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.baseline.is_some()
+    }
+
+    pub async fn replacement(&self) -> Candidate<'_> {
+        let Some((path, running)) = &self.baseline else {
+            return pending().await;
+        };
+        let mut failed: Option<(String, Instant)> = None;
+        loop {
+            sleep(Duration::from_secs(2)).await;
+            let Ok(id) = executable_id(path) else {
+                continue;
+            };
+            if id == *running
+                || failed
+                    .as_ref()
+                    .is_some_and(|(last, at)| *last == id && at.elapsed() < Duration::from_secs(60))
+            {
+                continue;
+            }
+            // The opt link can disappear or move more than once during an upgrade.
+            let candidate = Candidate { path, id };
+            sleep(Duration::from_secs(2)).await;
+            if candidate.ready().await {
+                eprintln!("cstm: executable replaced, finishing active work before restart");
+                return candidate;
+            }
+            if candidate.matches() {
+                if failed
+                    .as_ref()
+                    .is_none_or(|(last, _)| *last != candidate.id)
+                {
+                    eprintln!(
+                        "cstm: replacement failed the version check, keeping the current worker"
+                    );
+                }
+                failed = Some((candidate.id, Instant::now()));
+            }
+        }
+    }
+}
+
+pub struct Candidate<'a> {
+    path: &'a Path,
+    id: String,
+}
+
+impl Candidate<'_> {
+    fn matches(&self) -> bool {
+        executable_id(self.path).is_ok_and(|id| id == self.id)
+    }
+
+    /// A probe may race an unlink, a permission change or a second upgrade.
+    pub async fn ready(&self) -> bool {
+        if !self.matches() {
+            return false;
+        }
+        let mut command = Command::new(self.path);
+        command
+            .arg("--version")
+            .env_clear()
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        matches!(timeout(Duration::from_secs(3), command.output()).await,
+            Ok(Ok(output)) if output.status.success() && output.stdout.starts_with(b"cstm "))
+            && self.matches()
     }
 }

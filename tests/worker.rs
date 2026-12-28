@@ -16,13 +16,25 @@ use tokio_tungstenite::{
 
 #[tokio::test]
 async fn local_worker_checks_identity_and_sends_authenticated_tool_output() {
-    deliver(Scenario::Accepted { upgrade: false }).await;
+    deliver(Scenario::Accepted).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn managed_upgrade_finishes_the_in_flight_send_before_requesting_a_restart() {
-    deliver(Scenario::Accepted { upgrade: true }).await;
+    deliver(Scenario::Upgrade).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn explicit_stop_during_upgrade_waits_for_the_receipt_and_cancels_restart() {
+    deliver(Scenario::StopDuringUpgrade).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn withdrawn_upgrade_keeps_the_worker_and_allows_a_later_replacement() {
+    deliver(Scenario::WithdrawUpgrade).await;
 }
 
 #[tokio::test]
@@ -43,7 +55,13 @@ async fn leaving_during_thread_read_prevents_a_turn_in_the_next_consortium() {
 }
 
 enum Scenario {
-    Accepted { upgrade: bool },
+    Accepted,
+    #[cfg(target_os = "linux")]
+    Upgrade,
+    #[cfg(target_os = "linux")]
+    StopDuringUpgrade,
+    #[cfg(target_os = "linux")]
+    WithdrawUpgrade,
     FailedDrain,
     Error(i32, bool, &'static str),
     Rejoin,
@@ -77,7 +95,17 @@ async fn deliver(scenario: Scenario) {
     run(target, &["join", "demo", "--as", "target"]);
     let body = format!("review this {}hidden suffix", "가".repeat(120));
     run(sender, &["send", "target", &body]);
-    let upgrade = matches!(scenario, Scenario::Accepted { upgrade: true });
+    #[cfg(target_os = "linux")]
+    let (upgrade, stop_on_upgrade, withdraw) = (
+        matches!(
+            scenario,
+            Scenario::Upgrade | Scenario::StopDuringUpgrade | Scenario::WithdrawUpgrade
+        ),
+        matches!(scenario, Scenario::StopDuringUpgrade),
+        matches!(scenario, Scenario::WithdrawUpgrade),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (upgrade, stop_on_upgrade, withdraw) = (false, false, false);
     #[cfg(target_os = "linux")]
     if upgrade {
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_cstm"), &installed).unwrap();
@@ -103,7 +131,7 @@ async fn deliver(scenario: Scenario) {
     };
 
     timeout(Duration::from_secs(15), async {
-        if matches!(scenario, Scenario::Accepted { upgrade: false }) {
+        if matches!(scenario, Scenario::Accepted) {
             // Stop while the WebSocket handshake is waiting. No turn could
             // have begun. Immediate restart must still deliver this job.
             let mut child = start();
@@ -118,6 +146,8 @@ async fn deliver(scenario: Scenario) {
                 .unwrap();
         }
         let mut child = start();
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut log = upgrade.then(|| BufReader::new(child.stderr.take().unwrap()).lines());
         let (socket, _) = server.accept().await.unwrap();
         let mut ws = accept_hdr_async(socket, check_auth).await.unwrap();
         let mut methods = Vec::new();
@@ -175,16 +205,18 @@ async fn deliver(scenario: Scenario) {
                     }
                     // Delay acceptance until shutdown has actually begun.
                     if upgrade {
-                        use tokio::io::{AsyncBufReadExt, BufReader};
                         let next = home.path().join("next");
                         fs::copy(env!("CARGO_BIN_EXE_cstm"), &next).unwrap();
                         fs::rename(next, &installed).unwrap();
-                        let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
-                        let event = log.next_line().await.unwrap().unwrap();
+                        let event = log.as_mut().unwrap().next_line().await.unwrap().unwrap();
                         assert!(event.contains("executable replaced"), "{event}");
                         assert!(child.try_wait().unwrap().is_none());
                         assert_eq!(run(target, &["inbox"])[0]["state"], "sending");
-                    } else {
+                        if withdraw {
+                            fs::remove_file(&installed).unwrap();
+                        }
+                    }
+                    if !upgrade || stop_on_upgrade {
                         let mut stopping = tokio::process::Command::from(command(target))
                             .args(["daemon", "stop"])
                             .stdout(std::process::Stdio::null())
@@ -250,7 +282,16 @@ async fn deliver(scenario: Scenario) {
             };
             assert_eq!(run(target, &["inbox"])[0]["state"], expected);
         }
-        if upgrade {
+        if withdraw {
+            let event = log.as_mut().unwrap().next_line().await.unwrap().unwrap();
+            assert!(event.contains("resuming work"), "{event}");
+            assert!(child.try_wait().unwrap().is_none());
+            assert_eq!(run(target, &["daemon", "status"])["running"], true);
+            let next = home.path().join("next");
+            fs::copy(env!("CARGO_BIN_EXE_cstm"), &next).unwrap();
+            fs::rename(next, &installed).unwrap();
+        }
+        if upgrade && !stop_on_upgrade {
             assert_eq!(child.wait().await.unwrap().code(), Some(75));
             assert_eq!(run(target, &["daemon", "status"])["running"], false);
             // The replacement must obtain the lock without replaying the DM.

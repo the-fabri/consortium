@@ -6,16 +6,13 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
-pub(super) fn publish(dir: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    let auto_update = platform::managed::executable().is_some();
-    #[cfg(not(target_os = "linux"))]
-    let auto_update = false;
+pub(super) fn publish(dir: &Path, updates: &platform::managed::Monitor) -> Result<()> {
     let record = json!({
         "pid": std::process::id(),
         "version": env!("CARGO_PKG_VERSION"),
         "binary": platform::current_binary().ok(),
-        "auto_update": auto_update,
+        "auto_update": updates.enabled(),
+        "auto_update_error": updates.warning,
         "codex": codex::connection_key(),
     });
     fs::write(dir.join("daemon.target"), record.to_string())?;
@@ -29,6 +26,7 @@ pub(crate) struct Worker {
     pub version: Option<String>,
     pub binary_matches: Option<bool>,
     pub auto_update: bool,
+    pub auto_update_error: Option<String>,
     pub target_matches: Option<bool>,
 }
 
@@ -62,6 +60,7 @@ pub(crate) async fn inspect(dir: &Path) -> Result<Option<Worker>> {
         version,
         binary_matches,
         auto_update: record["auto_update"] == true,
+        auto_update_error: record["auto_update_error"].as_str().map(str::to_owned),
         target_matches: key.zip(codex::connection_key()).map(|(a, b)| a == b),
     }))
 }

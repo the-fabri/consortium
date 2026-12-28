@@ -266,13 +266,13 @@ Codex and the Antigravity listener recheck the original membership after connect
 
 Check the [release notes](https://github.com/the-fabri/consortium/releases) before updating. To back up the database, stop workers, sharing servers, MCP processes and adapters, then copy the state directory to a private location. For [shared connections](docs/sharing.md), keep the CLI and workers on both machines at the same version.
 
-- **Linux user service.** With automatic updates enabled, `brew upgrade cstm` also refreshes the running worker. The worker checks the replacement at its registered path (Homebrew's `opt` path), then finishes active deliveries and syncs. Allow a few seconds for systemd to start the new binary. A stopped service stays stopped.
+- **Linux user service.** With automatic updates enabled, `brew upgrade cstm` also refreshes the running worker. The worker checks the replacement at its registered path (Homebrew's `opt` path) before and after finishing active deliveries and syncs. If the file changes again or fails the final check, the worker resumes delivery and keeps watching. A stop request during this transition cancels the restart. Allow a few seconds for systemd to start the new binary. A stopped service stays stopped.
 - **Manual worker.** Run `cstm daemon stop` before updating and `cstm daemon start` afterwards. Run `brew upgrade cstm`, repeat the cargo-binstall command, or replace the download at the same path. For a source build, change `--tag` to the new release tag.
 - **Client integrations.** If skills or hooks change, repeat `cstm setup` for the clients you use. Reopen existing client sessions to pick up the new MCP process.
 
 Run `cstm doctor` in a regular terminal to check your installation and connections without changing them. A sandbox that blocks socket access can make a running worker appear unreachable.
 
-In JSON, `daemon_version` identifies the worker version, `daemon_binary_matches` compares its executable with the CLI, and `daemon_auto_update` indicates whether it watches for replacements. `codex.worker_matches` compares Codex connection settings separately. A `null` version or comparison means that check was unavailable.
+In JSON, `daemon_version` identifies the worker version, `daemon_binary_matches` compares its executable with the CLI, and `daemon_auto_update` indicates whether it watches for replacements. If the worker cannot verify its launch path, it keeps delivering messages and reports the reason in `daemon_auto_update_error`. Inspect the command and environment with `systemctl --user cat cstm.service`. `codex.worker_matches` compares Codex connection settings separately. A `null` version or comparison means that check was unavailable.
 
 ### Removing an installation
 
@@ -280,6 +280,7 @@ In JSON, `daemon_version` identifies the worker version, `daemon_binary_matches`
 
 - `cstm setup` records managed entries in `setup.json` under the state directory and uses the absolute path of the installed binary. Remove the registrations before moving the binary. `cstm install` only copies the shared skill to `~/.agents/skills/consortium/SKILL.md`.
 - `cstm uninstall` checks the installation path and the saved contents before removing managed files. Files from other homes and older records without a path are preserved. For a pathless record, repeat the relevant setup in its original home and profile before uninstalling.
+- On Linux, if `cstm uninstall` cannot verify the service loaded by systemd or its running worker, it keeps the registration and lists `unit` in `preserved_modified`. Check `systemctl --user status cstm.service` before removing the binary.
 - Before switching installation methods or removing the CLI, run **`cstm uninstall`** in the same account and profile. It removes matching managed entries and reports edits it preserved. Stop any manual worker. Use `brew uninstall cstm`, `cargo uninstall cstm` or delete the downloaded file. For an earlier Cargo install under `~/.local`, use `cargo uninstall --root "$HOME/.local" cstm`. The database and messages remain on disk.
 
 Stopping a sharing server or removing a binary does not revoke grants. Use `cstm shares`, `cstm revoke` or `cstm unshare` on the host and `cstm disconnect` on the client before retiring an installation. See [Stop access](docs/sharing.md#stop-access).

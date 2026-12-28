@@ -17,9 +17,17 @@ use tokio::{
 const SETUP: &[&str] = &["setup", "agy", "--service"];
 const UNIT: &str = ".config/systemd/user/cstm.service";
 const STATE: &str = ".local/state/cstm";
+const COMMON: &str = ".config/systemd/user/service.d/10-defaults.conf";
 
 fn binary(root: &Path) -> PathBuf {
     root.join("opt/cstm/bin/cstm")
+}
+
+fn legacy_unit(root: &Path) -> String {
+    format!(
+        "[Unit]\nDescription=Consortium local Codex delivery\n\n[Service]\nExecStart=\"{}\" daemon run\nRestart=on-failure\nRestartSec=5\nUMask=0077\n\n[Install]\nWantedBy=default.target\n",
+        binary(root).display()
+    )
 }
 
 fn install(root: &Path, version: &str) {
@@ -54,13 +62,26 @@ case "$1" in
         case "$4" in
             LoadState) echo not-found ;;
             *) echo "LoadState=loaded"
-               echo "FragmentPath=$HOME/.config/systemd/user/cstm.service"
-               echo "DropInPaths=${OVERRIDE-}"
+               echo "FragmentPath=${FRAGMENT-$HOME/.config/systemd/user/cstm.service}"
+               defaults="$HOME/.config/systemd/user/service.d"
+               if [ -n "${OVERRIDE-}" ]; then
+                   echo "DropInPaths=$OVERRIDE"
+               else
+                   printf 'DropInPaths=%s/10-defaults.conf "%s/20 accounting.conf"\n' "$defaults" "$defaults"
+               fi
+               echo "NeedDaemonReload=${STALE-no}"
                echo "MainPID=$pid" ;;
         esac ;;
     is-active) echo active ;;
     is-enabled) echo enabled ;;
-    daemon-reload|enable) ;;
+    daemon-reload)
+        if [ -n "${REJECT_RELOAD-}" ] && [ ! -f "$HOME/reloaded" ]; then
+            : > "$HOME/reloaded"
+            exit 1
+        fi
+        if [ -n "${EDIT-}" ]; then echo '# edited' >> "$HOME/.config/systemd/user/cstm.service"; fi ;;
+    enable) ;;
+    disable) if [ "$pid" != 0 ]; then exec "$HOME/opt/cstm/bin/cstm" daemon stop; fi ;;
     try-restart) exec "$HOME/opt/cstm/bin/cstm" daemon stop ;;
     *) exit 1 ;;
 esac
@@ -68,6 +89,18 @@ esac
     )
     .unwrap();
     fs::set_permissions(systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+    let common = root.join(COMMON);
+    fs::create_dir_all(common.parent().unwrap()).unwrap();
+    fs::write(
+        common.with_file_name("20 accounting.conf"),
+        "[Service]\nCPUAccounting=yes\n",
+    )
+    .unwrap();
+    fs::write(
+        common,
+        "# distro default\n[Service]\nTimeoutStopFailureMode=abort\n",
+    )
+    .unwrap();
     home
 }
 
@@ -88,7 +121,10 @@ fn read(root: &Path, args: &[&str]) -> Value {
 }
 
 async fn start(root: &Path, managed: bool) -> Child {
-    let mut cmd = command(root);
+    launch(root, command(root), managed).await
+}
+
+async fn launch(root: &Path, mut cmd: Command, managed: bool) -> Child {
     if managed {
         cmd.env("CSTM_SERVICE_EXECUTABLE", binary(root))
             .env("INVOCATION_ID", "test");
@@ -107,15 +143,140 @@ async fn start(root: &Path, managed: bool) -> Child {
 }
 
 #[tokio::test]
+async fn pinned_launch_does_not_follow_opt_even_if_it_starts_on_the_same_file() {
+    let home = fixture();
+    let root = home.path();
+    let mut pinned = Command::new(root.join("Cellar/cstm/1/bin/cstm"));
+    pinned.env_clear().env("HOME", root).env("PATH", root);
+    timeout(Duration::from_secs(12), async {
+        let mut worker = launch(root, pinned, true).await;
+        let doctor = read(root, &["doctor"]);
+        assert_eq!(doctor["daemon_binary_matches"], true);
+        assert_eq!(doctor["daemon_auto_update"], false);
+        assert!(
+            doctor["daemon_auto_update_error"]
+                .as_str()
+                .unwrap()
+                .contains("launch path")
+        );
+        let result = command(root).arg("doctor").output().unwrap();
+        assert!(String::from_utf8_lossy(&result.stdout).contains("Automatic updates are paused"));
+        install(root, "2");
+        sleep(Duration::from_secs(5)).await;
+        assert!(worker.try_wait().unwrap().is_none());
+        read(root, &["daemon", "stop"]);
+        assert!(worker.wait().await.unwrap().success());
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn rejected_defaults_leave_no_registration_or_integrations_and_keep_concurrent_edits() {
+    let home = fixture();
+    let root = home.path();
+    for directive in [
+        "ExecStart=/bin/true",
+        "Environment=CSTM_SERVICE_EXECUTABLE=/other",
+        "Environment=CODEX_HOME=/other",
+        "RestartForceExitStatus=",
+    ] {
+        fs::write(root.join(COMMON), format!("[Service]\n{directive}\n")).unwrap();
+        let result = command(root).args(SETUP).output().unwrap();
+        assert!(!result.status.success(), "{directive}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("overridden"));
+        for f in [UNIT, ".agents", ".gemini", ".local/state/cstm/setup.json"] {
+            assert!(!root.join(f).exists(), "unexpected {f}");
+        }
+    }
+    let result = command(root)
+        .env("EDIT", "yes")
+        .args(SETUP)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(
+        fs::read_to_string(root.join(UNIT))
+            .unwrap()
+            .ends_with("# edited\n")
+    );
+    assert!(
+        !fs::read_to_string(root.join("log"))
+            .unwrap()
+            .contains("enable")
+    );
+}
+
+#[tokio::test]
+async fn uninstall_only_disables_the_registered_service() {
+    let home = fixture();
+    let root = home.path();
+    let unit = root.join(UNIT);
+    let other = root.join("other.service");
+    let path = root.join(STATE).join("setup.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::set_permissions(root.join(STATE), fs::Permissions::from_mode(0o700)).unwrap();
+    let text = legacy_unit(root);
+    fs::write(&unit, &text).unwrap();
+    fs::write(&other, &text).unwrap();
+    fs::write(
+        &path,
+        json!({"unit":text, "locations":{"unit":unit}}).to_string(),
+    )
+    .unwrap();
+    for (key, value) in [
+        ("FRAGMENT", other.to_str().unwrap()),
+        ("STALE", "yes"),
+        ("OVERRIDE", "/unknown/cstm.service.d/custom.conf"),
+    ] {
+        let out = command(root)
+            .env(key, value)
+            .args(["uninstall", "--json-output"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["preserved_modified"], json!(["unit"]));
+        assert_eq!(fs::read_to_string(&unit).unwrap(), text);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap()["unit"],
+            text
+        );
+    }
+    fs::write(root.join("pid"), "12345\n").unwrap();
+    assert_eq!(
+        read(root, &["uninstall"])["preserved_modified"],
+        json!(["unit"])
+    );
+    let log = fs::read_to_string(root.join("log")).unwrap();
+    assert!(!log.contains("disable") && !log.contains("daemon-reload"));
+    let mut worker = timeout(Duration::from_secs(5), start(root, false))
+        .await
+        .unwrap();
+    assert_eq!(read(root, &["uninstall"])["unregistered"], json!(["unit"]));
+    assert!(
+        timeout(Duration::from_secs(5), worker.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(!unit.exists());
+    assert!(other.exists());
+    assert!(
+        fs::read_to_string(root.join("log"))
+            .unwrap()
+            .contains("disable --now cstm.service")
+    );
+}
+
+#[tokio::test]
 async fn only_the_verified_service_follows_upgrades_after_one_setup() {
     let home = fixture();
     let root = home.path();
     let unit = root.join(UNIT);
     let path = root.join(STATE).join("setup.json");
-    let legacy = format!(
-        "[Unit]\nDescription=Consortium local Codex delivery\n\n[Service]\nExecStart=\"{}\" daemon run\nRestart=on-failure\nRestartSec=5\nUMask=0077\n\n[Install]\nWantedBy=default.target\n",
-        binary(root).display()
-    );
+    let legacy = legacy_unit(root);
     fs::create_dir_all(unit.parent().unwrap()).unwrap();
     fs::write(&unit, &legacy).unwrap();
     timeout(Duration::from_secs(30), async {
@@ -173,6 +334,20 @@ async fn only_the_verified_service_follows_upgrades_after_one_setup() {
         );
         assert!(!root.join(".agents").exists());
         fs::write(&unit, &legacy).unwrap();
+
+        // A failed reload during migration must restore both the previous
+        // unit and its original record, leaving the live worker untouched.
+        let failed = command(root)
+            .env("REJECT_RELOAD", "1")
+            .args(SETUP)
+            .output()
+            .unwrap();
+        assert!(!failed.status.success());
+        assert!(root.join("reloaded").is_file());
+        assert_eq!(fs::read_to_string(&unit).unwrap(), legacy);
+        assert_eq!(fs::read_to_string(&path).unwrap(), manifest.to_string());
+        assert!(!root.join(".agents").exists());
+        assert!(old.try_wait().unwrap().is_none());
 
         let setup = tokio::process::Command::from(command(root))
             .args(SETUP)

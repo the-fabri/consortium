@@ -125,7 +125,9 @@ fn doctor(v: &Value, s: &Style) -> String {
     r.connection("Daemon", &v["daemon_reachable"], &v["daemon_error"]);
     let unit = &v["systemd"];
     let current = v["daemon_binary_matches"] == true && v["daemon_version"] == v["version"];
-    let needs_setup = unit["managed_worker"] == true && v["daemon_auto_update"] != true;
+    let update_error = v["daemon_auto_update_error"].as_str();
+    let needs_setup =
+        unit["managed_worker"] == true && v["daemon_auto_update"] != true && update_error.is_none();
     if v["daemon_reachable"] == true {
         let version = v["daemon_version"]
             .as_str()
@@ -149,6 +151,9 @@ fn doctor(v: &Value, s: &Style) -> String {
             current && !needs_setup,
             &format!("{version} · {details}"),
         );
+        if let Some(reason) = update_error {
+            r.check("Auto update", false, &clean(reason));
+        }
     }
     #[cfg(target_os = "linux")]
     if unit["active"].is_null() && unit["enabled"].is_null() {
@@ -257,6 +262,10 @@ fn doctor(v: &Value, s: &Style) -> String {
                 "Start the local worker with cstm daemon start."
             };
             lines.push(format!("  {hint}"));
+        } else if update_error.is_some() {
+            lines.push(
+                "  Inspect the service launch path with systemctl --user cat cstm.service.".into(),
+            );
         } else if !current || needs_setup {
             let hint = if v["daemon_auto_update"] == true && unit["managed_worker"] == true {
                 "Allow the service to finish active deliveries and restart, then run cstm doctor again."
