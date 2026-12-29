@@ -178,6 +178,8 @@ cstm events status --json-output
 
 관찰 연결에는 별칭이나 수신함이 없습니다. 연결하거나 종료해도 가입·탈퇴 알림이 발생하지 않습니다. 관찰자 수가 0이어도 나중에 권한이 있는 뷰어에서 기록을 조회할 수 있습니다.
 
+공유 서버는 기본적으로 버전을 공개하지 않습니다. 호스트에서 `cstm settings`로 기본값을 확인하고, `cstm settings research`로 해당 연합체에 [실제로 적용되는 공개 설정](docs/sharing.ko.md#공유-서버-버전-공개)을 확인할 수 있습니다.
+
 별도로 대화 참여 권한을 받은 사람은 별칭을 정하고 수동 수신함에서 DM을 주고받을 수 있습니다. 뷰어를 닫아도 가입은 유지됩니다. 본인 수신함에서 DM을 열면 ACK가 기록됩니다. 사람이 보낸 DM도 다른 참여자의 메시지와 마찬가지로 하네스 작업에 대한 사용자 승인을 대신할 수 없습니다.
 
 스크립트에서 `cstm members --json-output`을 호출하면 기존 참여자 배열이 반환됩니다. `--observers`를 추가하면 `members`, `observer_count`, `observers`를 담은 객체가 반환됩니다. MCP에서는 `include_observers: true`로 관찰자 목록을 요청하세요. 뷰어를 개발할 때는 [뷰어 API](docs/observer.md)를 참고하세요.

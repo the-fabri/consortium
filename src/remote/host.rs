@@ -1,12 +1,86 @@
 //! All authorization and the corresponding state change share one SQLite
 //! transaction, including for long-lived stdio connections.
 use super::{ack, random_key, sync, valid_key};
-use crate::{Command, actions, mcp, store};
+use crate::{Command, VersionSetting, actions, mcp, store};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, io::Write, path::Path};
+
+fn require_hosted(db: &Connection, name: &str) -> Result<()> {
+    let local: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rooms WHERE name=?1
+         AND NOT EXISTS(SELECT 1 FROM links WHERE room=?1))",
+        [name],
+        |r| r.get(0),
+    )?;
+    ensure!(local, "expected a local consortium");
+    Ok(())
+}
+
+// Resolve on the host, in the transaction that authorizes the viewer.
+// A room's explicit off must win even if the host default is on.
+#[derive(Default)]
+struct SharingSettings {
+    share_version: bool,
+    overridden: bool,
+}
+
+fn sharing_settings(db: &Connection, room: Option<&str>) -> Result<SharingSettings> {
+    let mut query = db.prepare_cached(
+        "SELECT share_version,room IS NOT NULL FROM sharing_settings
+         WHERE room IS NULL OR room=? ORDER BY room IS NOT NULL DESC LIMIT 1",
+    )?;
+    Ok(query
+        .query_row([room], |r| {
+            Ok(SharingSettings {
+                share_version: r.get(0)?,
+                overridden: r.get(1)?,
+            })
+        })
+        .optional()?
+        .unwrap_or_default())
+}
+
+pub(super) fn shared_version(db: &Connection, room: &str) -> Result<Option<&'static str>> {
+    Ok(sharing_settings(db, Some(room))?
+        .share_version
+        .then_some(env!("CARGO_PKG_VERSION")))
+}
+
+pub fn settings(name: Option<&str>, change: Option<VersionSetting>) -> Result<Value> {
+    let mut db = store::open()?;
+    let tx = if change.is_some() {
+        db.transaction_with_behavior(TransactionBehavior::Immediate)?
+    } else {
+        db.transaction()?
+    };
+    if let Some(room) = name {
+        require_hosted(&tx, room)?;
+    }
+    match change {
+        Some(VersionSetting::Inherit) => {
+            let room = name.context("inherit requires a local consortium name")?;
+            tx.execute("DELETE FROM sharing_settings WHERE room=?", [room])?;
+        }
+        Some(value) => {
+            tx.execute(
+                "INSERT INTO sharing_settings(room,share_version) VALUES(?,?)
+                 ON CONFLICT DO UPDATE SET share_version=excluded.share_version",
+                params![name, matches!(value, VersionSetting::On)],
+            )?;
+        }
+        None => {}
+    }
+    let settings = sharing_settings(&tx, name)?;
+    tx.commit()?;
+    Ok(json!({
+        "name": name,
+        "share_version": settings.share_version,
+        "source": if settings.overridden { "consortium" } else { "host" },
+    }))
+}
 
 pub fn share(name: &str, out: &Path, kind: &str, label: Option<&str>) -> Result<Value> {
     if let Some(label) = label {
@@ -17,13 +91,7 @@ pub fn share(name: &str, out: &Path, kind: &str, label: Option<&str>) -> Result<
     }
     let mut db = store::open()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let local: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM rooms WHERE name=?1
-         AND NOT EXISTS(SELECT 1 FROM links WHERE room=?1))",
-        [name],
-        |r| r.get(0),
-    )?;
-    ensure!(local, "expected a local consortium");
+    require_hosted(&tx, name)?;
     let key = random_key()?;
     tx.execute(
         "INSERT INTO grants(room,kind,digest,label) VALUES(?,?,?,?)",

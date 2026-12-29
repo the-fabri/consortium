@@ -1,6 +1,6 @@
 //! Observer connections are independent of the owner's optional human
 //! membership. A live, room-scoped stream is required even for history.
-use super::host::Grant;
+use super::host::{Grant, shared_version};
 use crate::{
     message::Page,
     store::{self, observation},
@@ -59,7 +59,13 @@ pub(super) fn request(
             let result = if req["action"] == "history" {
                 observation::history(tx, &grant.room, Page::parse(req)?)?
             } else {
-                snapshot(tx, &grant, connection, false)?
+                snapshot(
+                    tx,
+                    &grant,
+                    connection,
+                    false,
+                    shared_version(tx, &grant.room)?,
+                )?
             };
             Ok(Json(result).into_response())
         }
@@ -67,12 +73,25 @@ pub(super) fn request(
     }
 }
 
-fn snapshot(db: &Connection, grant: &Grant, connection: &str, reset: bool) -> Result<Value> {
+fn with_version(mut data: Value, version: Option<&str>) -> Value {
+    if let Some(version) = version {
+        data["server_version"] = json!(version);
+    }
+    data
+}
+
+fn snapshot(
+    db: &Connection,
+    grant: &Grant,
+    connection: &str,
+    reset: bool,
+    version: Option<&str>,
+) -> Result<Value> {
     let mut data = observation::snapshot(db, &grant.room)?;
     data["connection"] = json!(connection);
     data["can_participate"] = json!(grant.can_participate());
     data["reset"] = json!(reset);
-    Ok(data)
+    Ok(with_version(data, version))
 }
 
 struct Observation {
@@ -80,6 +99,7 @@ struct Observation {
     id: String,
     cursor: String,
     count: i64,
+    version: Option<&'static str>,
     renewed: Instant,
     stop: watch::Receiver<bool>,
 }
@@ -108,16 +128,25 @@ impl Observation {
             [&grant.room],
         )?;
         let count = observation::count(tx, &grant.room)?;
+        let version = shared_version(tx, &grant.room)?;
         let (event, data) = if let Some(cursor) = after
             && observation::position(tx, &grant.room, cursor)?.is_some()
         {
             (
                 "ready",
-                json!({"name":grant.room,"connection":id,"cursor":cursor,
-                "observer_count":count,"can_participate":grant.can_participate()}),
+                with_version(
+                    json!({
+                        "name": grant.room, "connection": id, "cursor": cursor,
+                        "observer_count": count, "can_participate": grant.can_participate(),
+                    }),
+                    version,
+                ),
             )
         } else {
-            ("snapshot", snapshot(tx, &grant, &id, after.is_some())?)
+            (
+                "snapshot",
+                snapshot(tx, &grant, &id, after.is_some(), version)?,
+            )
         };
         let cursor = data["cursor"]
             .as_str()
@@ -130,6 +159,7 @@ impl Observation {
                 id,
                 cursor,
                 count,
+                version,
                 renewed: Instant::now(),
                 stop,
             },
@@ -157,8 +187,10 @@ impl Observation {
 
     fn read(&mut self, db: &Connection) -> Result<Option<Event>> {
         let room = &self.grant.room;
+        let version = shared_version(db, room)?;
         let Some(position) = observation::position(db, room, &self.cursor)? else {
-            let data = snapshot(db, &self.grant, &self.id, true)?;
+            self.version = version;
+            let data = snapshot(db, &self.grant, &self.id, true, version)?;
             self.cursor = data["cursor"]
                 .as_str()
                 .context("missing cursor")?
@@ -171,6 +203,16 @@ impl Observation {
                     .json_data(data)?,
             ));
         };
+        // Like observer counts, visibility is current connection metadata.
+        // Never persist a disclosed version in replayable history.
+        if version != self.version {
+            self.version = version;
+            return Ok(Some(
+                Event::default()
+                    .event("server.version")
+                    .json_data(with_version(json!({}), version))?,
+            ));
+        }
         let count = observation::count(db, room)?;
         if count != self.count {
             self.count = count;

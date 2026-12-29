@@ -44,6 +44,25 @@ A person who joins gets one inbox per key. Closing the app preserves it. Reopen 
 
 For an HTTPS proxy, allow POST on `/v2/observe` and, if needed, `/v2/participate`. Forward authorization, disable buffering for the event stream, and disable caching, write retries and sensitive logging. The server rejects browser origins. A web viewer needs a trusted backend that validates browser requests and protects the key. The machine-only NGINX example below does not expose either viewer path. When you press Ctrl+C, the server stops accepting connections, gives outstanding responses up to three seconds to drain, then closes blocked connections and waits for database cleanup.
 
+### Server version visibility
+
+By default, `cstm serve` omits its version from the viewer API. To let authenticated observers check for updates in just one consortium, run `cstm settings research --share-version on` on the host. This does not issue keys or start a server.
+
+To enable disclosure across the host, set any private exceptions **first**. The default applies to existing and future local consortia in the same cstm state directory.
+
+```sh
+cstm settings research --share-version off
+cstm settings --share-version on
+cstm settings
+cstm settings research
+```
+
+An explicit `on` or `off` always wins. Run `cstm settings research --share-version inherit` to remove the override. Changing the host default to `off` leaves explicit `on` overrides in place. An override survives key rotation and disappears when the consortium is deleted. A linked client cannot change the host's settings.
+
+Add `--json-output` to read the effective `share_version` boolean and its `source` (`host` or `consortium`). The `name` is null for the host default.
+
+The version belongs to the running sharing server. Changes reach open streams without a restart. Disabling disclosure cannot recall earlier responses or hide a version learned through another consortium on the same server. A separate manual MCP credential still receives MCP server information during initialization.
+
 ## Connect over SSH
 
 In this example the host already has a consortium named `research`. Create it first with `cstm create research` if needed. On the host, choose a new, private file outside the checkout.

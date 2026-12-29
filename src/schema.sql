@@ -1,5 +1,13 @@
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS rooms(name TEXT PRIMARY KEY);
+-- NULL is the host default. A room override belongs to this incarnation
+-- of the consortium, even if its last grant is revoked.
+CREATE TABLE IF NOT EXISTS sharing_settings(
+    room TEXT UNIQUE REFERENCES rooms(name) ON DELETE CASCADE,
+    share_version INTEGER NOT NULL CHECK(share_version IN (0,1))
+);
+-- SQLite UNIQUE treats NULLs as distinct. Allow just one default.
+CREATE UNIQUE INDEX IF NOT EXISTS sharing_default ON sharing_settings(1) WHERE room IS NULL;
 CREATE TABLE IF NOT EXISTS members(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     room TEXT NOT NULL REFERENCES rooms ON DELETE CASCADE,

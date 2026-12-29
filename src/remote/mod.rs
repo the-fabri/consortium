@@ -8,7 +8,7 @@ mod server;
 mod sync;
 
 pub use client::{connect, disconnect, route};
-pub use host::{manual_mcp, revoke, share, shares};
+pub use host::{manual_mcp, revoke, settings, share, shares};
 pub use server::serve;
 pub(crate) use sync::sync_until;
 pub use sync::{links, sync};

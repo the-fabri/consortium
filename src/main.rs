@@ -154,6 +154,15 @@ enum Command {
         #[arg(long)]
         credential: Option<PathBuf>,
     },
+    /// Inspect or change the host default or one local consortium's sharing settings
+    Settings {
+        /// Omit to manage the host default
+        name: Option<String>,
+        /// Show the running server version to authorized viewers (default off).
+        /// Use inherit on a consortium to remove its override.
+        #[arg(long, value_enum)]
+        share_version: Option<VersionSetting>,
+    },
     /// Issue a machine invitation, manual inbox key or viewer key
     Share {
         name: String,
@@ -214,6 +223,12 @@ enum Command {
     Uninstall,
     /// Install the shared skill for this user
     Install,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum VersionSetting {
+    On,
+    Off,
+    Inherit,
 }
 #[derive(Clone, Subcommand)]
 enum Preference {
@@ -336,6 +351,10 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Install => install()?,
         Command::Mcp { bind, credential } => return mcp::serve(bind, credential),
         Command::Serve { listen } => return remote::serve(listen, cli.json_output).await,
+        Command::Settings {
+            name,
+            share_version,
+        } => remote::settings(name.as_deref(), share_version)?,
         Command::Share {
             name,
             out,

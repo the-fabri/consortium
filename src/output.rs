@@ -497,6 +497,23 @@ pub fn render(command: &Command, v: &Value) -> String {
         }
         History { alias, .. } => messages(v, &s, &format!("History with @{}", clean(alias))),
         Create { .. } => format!("{ok} Created {}", s.accent(&text(&v["created"]))),
+        Settings { name, .. } => {
+            let scope = name
+                .as_deref()
+                .map(clean)
+                .unwrap_or_else(|| "Host default".into());
+            let source = match (name, v["source"].as_str()) {
+                (None, _) => "",
+                (_, Some("consortium")) => " (consortium override)",
+                _ => " (inherited from host)",
+            };
+            let value = if v["share_version"] == true {
+                "on"
+            } else {
+                "off"
+            };
+            format!("{} · share-version {value}{source}", s.accent(&scope))
+        }
         Delete { .. } => format!("{ok} Deleted {}", text(&v["deleted"])),
         Join { .. } => format!(
             "{ok} Joined {} as @{}{}",

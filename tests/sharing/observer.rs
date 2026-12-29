@@ -82,7 +82,9 @@ impl Events {
         }
         assert_eq!(name, expected);
         let data = data.unwrap();
-        if expected != "observers.changed" {
+        if matches!(expected, "observers.changed" | "server.version") {
+            assert!(cursor.is_none());
+        } else {
             let cursor = cursor.unwrap();
             if let Some(id) = data.get("cursor") {
                 assert_eq!(id, &cursor);
@@ -95,6 +97,101 @@ impl Events {
     fn ended(&mut self) {
         assert!(self.0.fill_buf().unwrap().is_empty());
     }
+}
+
+#[test]
+fn version_settings_belong_to_the_host_and_the_lifetime_of_a_local_room() {
+    let (host, client, _server) = pair();
+    host.reject(ACTOR, &["settings", "--share-version", "inherit"]);
+    host.reject(ACTOR, &["settings", "missing", "--share-version", "on"]);
+    client.reject(ACTOR, &["settings", "remote", "--share-version", "on"]);
+    assert_eq!(host.ok(ACTOR, &["settings"])["share_version"], false);
+    host.ok(ACTOR, &["settings", "private", "--share-version", "on"]);
+    assert_eq!(
+        host.ok(ACTOR, &["settings", "private"]),
+        json!({"name":"private","share_version":true,"source":"consortium"})
+    );
+    host.ok(ACTOR, &["delete", "private", "--confirm"]);
+    host.ok(ACTOR, &["create", "private"]);
+    assert_eq!(
+        host.ok(ACTOR, &["settings", "private"]),
+        json!({"name":"private","share_version":false,"source":"host"})
+    );
+}
+
+#[test]
+fn version_visibility_follows_the_effective_policy_on_live_and_resumed_streams() {
+    let (host, _, server) = pair();
+    let watcher = Client::new(&host, &server, "work", &["--observer", "--participate"]);
+    let private = Client::new(&host, &server, "private", &["--observer"]);
+    let mut live = watcher.stream(&Value::Null);
+    let snap = live.read("snapshot");
+    let refresh = || {
+        watcher.call(
+            WATCH,
+            json!({"action":"snapshot","connection":snap["connection"]}),
+        )
+    };
+    assert!(snap.get("server_version").is_none());
+    assert!(refresh().get("server_version").is_none());
+    let version = env!("CARGO_PKG_VERSION");
+    host.ok(ACTOR, &["settings", "private", "--share-version", "off"]);
+    host.ok(ACTOR, &["settings", "--share-version", "on"]);
+    assert_eq!(
+        live.read("server.version"),
+        json!({"server_version":version})
+    );
+    assert_eq!(refresh()["server_version"], version);
+    let history = watcher.call(
+        WATCH,
+        json!({"action":"history","connection":snap["connection"]}),
+    );
+    assert!(history.get("server_version").is_none());
+    let identity = watcher.call(PARTICIPATE, json!({"action":"whoami"}));
+    assert!(identity.get("server_version").is_none());
+    assert_eq!(host.ok(ACTOR, &["settings", "work"])["source"], "host");
+    let mut private_stream = private.stream(&Value::Null);
+    let private_snap = private_stream.read("snapshot");
+    assert!(private_snap.get("server_version").is_none());
+    // The viewer cannot change the policy, even with a participation grant.
+    assert_eq!(
+        watcher
+            .post(WATCH, json!({"action":"settings","share_version":false}))
+            .status(),
+        400
+    );
+    assert_eq!(
+        watcher
+            .post(
+                "/mcp",
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize"})
+            )
+            .status(),
+        401
+    );
+    host.ok(ACTOR, &["settings", "work", "--share-version", "off"]);
+    assert_eq!(live.read("server.version"), json!({}));
+    assert!(refresh().get("server_version").is_none());
+    assert_eq!(refresh()["cursor"], snap["cursor"]);
+    let mut hidden = watcher.stream(&snap["cursor"]);
+    assert!(hidden.read("ready").get("server_version").is_none());
+    host.ok(
+        ACTOR,
+        &["settings", "private", "--share-version", "inherit"],
+    );
+    assert_eq!(
+        private_stream.read("server.version")["server_version"],
+        version
+    );
+    let mut resumed = private.stream(&private_snap["cursor"]);
+    assert_eq!(resumed.read("ready")["server_version"], version);
+    host.ok(ACTOR, &["settings", "--share-version", "off"]);
+    assert_eq!(resumed.read("server.version"), json!({}));
+    host.ok(ACTOR, &["settings", "work", "--share-version", "on"]);
+    assert_eq!(
+        watcher.stream(&Value::Null).read("snapshot")["server_version"],
+        version
+    );
 }
 
 fn wait_count(host: &Device, n: i64) {

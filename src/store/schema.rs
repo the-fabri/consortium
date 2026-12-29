@@ -4,7 +4,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use std::time::Duration;
 use uuid::Uuid;
 
-const CURRENT: i64 = 5;
+const CURRENT: i64 = 6;
 
 pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
     db.busy_timeout(Duration::from_secs(3))?;
@@ -36,7 +36,9 @@ pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
         if previous == 0 && !shared && tx.table_exists(None, "messages")? {
             migrate_manual_adapter(&tx)?;
         }
-        prepare_observation(&tx, shared)?;
+        if previous < 5 {
+            prepare_observation(&tx, shared)?;
+        }
         if previous == 0 {
             migrate(&tx)?;
         } else {
@@ -48,10 +50,14 @@ pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
             // delivery state is evidence of a participant's acknowledgement.
             tx.execute_batch(include_str!("../schema.sql"))?;
         }
-        if shared {
-            restore_grants(&tx)?;
+        // Schema 6 only adds the optional sharing settings in schema.sql.
+        // Do not rebuild grants or regenerate an existing timeline.
+        if previous < 5 {
+            if shared {
+                restore_grants(&tx)?;
+            }
+            tx.execute_batch(include_str!("observation.sql"))?;
         }
-        tx.execute_batch(include_str!("observation.sql"))?;
         tx.pragma_update(None, "user_version", CURRENT)?;
     }
     tx.commit()?;
@@ -244,6 +250,29 @@ mod tests {
              PRAGMA user_version=4;",
         )?;
         Ok(db)
+    }
+
+    #[test]
+    fn schema_five_keeps_grants_and_timeline_private_by_default() -> Result<()> {
+        let mut db = original_database()?;
+        initialize(&mut db)?;
+        db.execute_batch(
+            "DROP TABLE sharing_settings;
+             INSERT INTO grants(room,kind,label,digest) VALUES('r','observer','audit',zeroblob(32));
+             INSERT INTO observer_changes(room,event) VALUES('r','start');
+             PRAGMA user_version=5;",
+        )?;
+        let snapshot = crate::store::observation::snapshot(&db, "r")?;
+        initialize(&mut db)?;
+        assert_eq!(version(&db)?, CURRENT);
+        assert_eq!(crate::store::observation::snapshot(&db, "r")?, snapshot);
+        assert_eq!(
+            db.query_row("SELECT label FROM grants", [], |r| r.get::<_, String>(0))?,
+            "audit"
+        );
+        let count: i64 = db.query_row("SELECT count(*) FROM sharing_settings", [], |r| r.get(0))?;
+        assert_eq!(count, 0);
+        Ok(())
     }
 
     #[test]

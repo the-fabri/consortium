@@ -29,11 +29,12 @@ data: {"name":"research","connection":"33d51249-6696-445d-928f-9bad37909d94","ca
 
 ```
 
-The host registers the connection and captures the roster, history boundary and replay position in one transaction. Keep reading while fetching history. Buffer events until the initial pages are applied.
+The host registers the connection and captures the roster, history boundary and replay position in one transaction. Keep reading while fetching history. Buffer timeline changes until the initial pages are applied. Apply connection metadata immediately.
 
 | Field | Use |
 | --- | --- |
 | `name`, `can_participate` | Host consortium name and permission to call the participation endpoint. A permitted key may have no current membership. |
+| `server_version` | Optional string such as `1.2.3` identifying the running `cstm serve` process. Only included when the [host enables it](sharing.md#server-version-visibility). Omission means unavailable, including on older hosts. |
 | `connection` | UUID of this stream. History and snapshot requests need the same key and a live connection. Each reconnect gets a fresh UUID. |
 | `observer_count` | Number of current streams including this one. Two streams on one key count twice. Disconnect usually removes a stream immediately. A lost lease expires within 30 seconds of its last renewal. |
 | `members` | Active memberships. Each `id` is stable through renames and changes on rejoin. `kind` is `agent` or `human`. `delivery` is `manual` or `automatic`. The harness name and kind are display metadata. A membership created through the participation endpoint is labeled `human` even if software holds the key. This label does not verify an identity. |
@@ -94,6 +95,9 @@ Apply buffered events in stream order and then process live frames. Use membersh
 | `message.delivery_changed` | `{"id":"…","to_id":"…","previous_state":"sending","state":"submitted"}`. Apply the transition to the recipient's queue counters, then update the named DM. |
 | `message.acknowledged` | `{"id":"…","acknowledged_at":1780000020}`. Keep this first ACK independently of the delivery state. |
 | `observers.changed` | `{"observer_count":2}`. A current count, with no new SSE ID or history entry. Rapid changes can coalesce. |
+| `server.version` | `{"server_version":"1.2.3"}` when the host starts sharing its version or `{}` when it stops. Connection metadata only, with no new SSE ID, history entry or replay. Changes can coalesce. |
+
+Replace the displayed version on each `snapshot`, `ready` or `server.version`. Clear it when the field is absent or the stream closes. Keep it separate from the saved timeline and cursor. Treat the value as untrusted display data. Compare versions locally and keep credentials, host names and reported versions out of release queries.
 
 DM states include `pending`, `sending`, `submitted`, `unknown`, `skipped`, `rejected`, `cancelled` and `manual`. See [delivery semantics](../README.md#storage-and-trust). Neither a successful delivery nor a missing ACK proves whether someone read the DM.
 
@@ -101,7 +105,7 @@ Start queue counters from the snapshot. Apply each new DM and delivery transitio
 
 Persist a cursor only with the complete view it represents. After a disconnect, POST `{"action":"stream","after":"1ad03cb24a4ab9135c04423c93c4d732"}` if that view is available. Otherwise open a new stream without `after`.
 
-- A valid position produces `ready` with `connection`, `name`, `can_participate`, `observer_count` and `cursor`. Use the new connection and apply changes strictly after that cursor. Resume from the most recent **applied** SSE ID.
+- A valid position produces `ready` with `connection`, `name`, `can_participate`, `observer_count`, `cursor` and optionally `server_version`. Use the new connection and apply changes strictly after that cursor. Resume from the most recent **applied** SSE ID.
 - A foreign or expired position produces a fresh `snapshot` with `reset: true`. A slow open stream can receive the same reset. Discard buffered changes and outstanding responses from the superseded snapshot. Restart the initial history scan. Never mix data between credentials or connections.
 - The host currently retains up to 1,024 changes per observed consortium. Removing its last observation grant clears this replay buffer. The retained timeline remains available to future authorized viewers.
 - Stop the stream when the viewer closes. A disconnect may also mean the host revoked access. Use bounded backoff on transport failure and stop retrying after a 401.
