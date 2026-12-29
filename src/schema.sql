@@ -4,10 +4,17 @@ CREATE TABLE IF NOT EXISTS members(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     room TEXT NOT NULL REFERENCES rooms ON DELETE CASCADE,
     alias TEXT NOT NULL, session TEXT NOT NULL, harness TEXT NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1
+    active INTEGER NOT NULL DEFAULT 1,
+    -- Assigned by the host for one membership, including after it retires.
+    -- A connecting machine's local delivery reservation needs no public ID.
+    public_id TEXT,
+    -- Participant type survives grant revocation. The delivery harness and
+    -- opaque session address do not identify a person.
+    member_kind TEXT NOT NULL DEFAULT 'agent' CHECK(member_kind IN ('agent','human'))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS session_room ON members(session) WHERE active=1;
 CREATE UNIQUE INDEX IF NOT EXISTS room_alias ON members(room,alias) WHERE active=1;
+CREATE UNIQUE INDEX IF NOT EXISTS member_public_id ON members(public_id);
 CREATE TABLE IF NOT EXISTS preferences(
     member INTEGER REFERENCES members ON DELETE CASCADE,
     event TEXT NOT NULL, PRIMARY KEY(member,event)
@@ -78,7 +85,8 @@ FROM entries e LEFT JOIN acknowledgements a USING(recipient,uuid);
 CREATE TABLE IF NOT EXISTS grants(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     room TEXT NOT NULL REFERENCES rooms ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK(kind IN ('invite','machine','manual')),
+    kind TEXT NOT NULL CHECK(kind IN ('invite','machine','manual','observer','human','observer+human')),
+    label TEXT,
     digest BLOB NOT NULL UNIQUE,
     -- Sequence zero denotes a departure from a client predating numbered attempts.
     resumed_through INTEGER NOT NULL DEFAULT -1,

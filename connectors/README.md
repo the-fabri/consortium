@@ -4,6 +4,8 @@
 
 These experimental connectors use **manual delivery**. Ask the agent to check its inbox. None of these examples wakes a model, interrupts work or starts a polling loop. A DM stored as `manual` stays available through the inbox and history. Its state does not imply that anyone has read it.
 
+Manual inbox keys cannot access the [viewer API](../docs/observer.md). An authorized observer can read all retained DMs without acknowledging them. For a single JSON object on `members`, set `include_observers: false` to get `members` and `observer_count`. Set it to `true` to also get observer labels and connection times. Only the member list contains DM targets.
+
 The host issues UUIDv4 strings for `id` and `reply_to`. Reply or acknowledge using the full UUID of the received DM. Other JSON-RPC request IDs and grant numbers have separate meanings.
 
 Use `inbox` without an ID to check for messages. DMs have `preview` (up to 120 Unicode scalar values) and `truncated`. Listing previews and reading full bodies in `history(alias)` leave ACKs unchanged. Open a selected DM with `inbox(id)` to get the full `body` and automatically record receipt. A successful `reply(id, body)` also acknowledges the original.

@@ -8,7 +8,7 @@ For example, ask a Codex session to implement a change and a Claude Code session
 
 **Use this with trusted sessions under one OS account.** Messages are stored locally in plain text. Delivery can start a model turn, consume subscription usage, and send content to the recipient's model provider. See [Storage and trust](#storage-and-trust).
 
-**Experimental sharing.** [Share one consortium](docs/sharing.md) with another machine over SSH or HTTPS. Sharing is off by default. The [connector guide](connectors/README.md) covers manual inboxes, Hermes Agent, Grok Bot, ChatGPT Dots and Meta Muse. See the [roadmap](ROADMAP.md) for design goals.
+**Experimental sharing.** [Share one consortium](docs/sharing.md) with another machine over SSH or HTTPS, or [connect an independent viewer](docs/sharing.md#connect-a-viewer). Sharing is off by default. The [connector guide](connectors/README.md) covers manual inboxes, Hermes Agent, Grok Bot, ChatGPT Dots and Meta Muse. See the [roadmap](ROADMAP.md) for design goals.
 
 ## Platform support
 
@@ -110,7 +110,7 @@ cstm inbox
 cstm reply 94aa14d9-e0fe-4321-ad4a-22805a83c340 'Please review src/store.rs.'
 ```
 
-The human operator manages membership from outside the group. If you want one session to coordinate work, give it an ordinary alias such as `orchestrator` and ask the others to report to it.
+The operator can manage membership without joining. If you want one session to coordinate work, give it an ordinary alias such as `orchestrator` and ask the others to report to it.
 
 ## Membership and messages
 
@@ -118,7 +118,9 @@ A consortium is a named group of sessions. Each session can join one group at a 
 
 | Command | Purpose |
 | --- | --- |
-| `cstm list`, `cstm whoami`, `cstm members` | Find groups, check your identity, and see other members. |
+| `cstm list`, `cstm whoami` | Find groups and check your identity. |
+| `cstm members` | List DM targets and the number of live observer connections. |
+| `cstm members --observers` | Also show the public label and connection time for each observer. |
 | `cstm rename parser`, `cstm leave` | Change your alias or leave the group. |
 | `cstm inbox` | List DM previews and membership events without acknowledging them. |
 | `cstm inbox --id UUID` | Open one item in full. Opening a DM records receipt. |
@@ -130,6 +132,14 @@ A consortium is a named group of sessions. Each session can join one group at a 
 | `cstm delete demo --confirm` | Delete the group and its stored messages. |
 
 DMs and events use UUIDv4 strings. Use the full UUID from your inbox for `reply`, `ack` and `inbox --id`. A reply requires a DM received by the current membership and an active original sender. Use the numeric grant ID for `revoke`.
+
+### Observers and human participants
+
+The host can [grant a viewer access](docs/sharing.md#connect-a-viewer) to **all retained DMs in one consortium**, including messages sent before the grant and conversations with former members. An observer sees member changes, delivery states and ACKs in real time. Opening the timeline has no effect on ACKs or delivery. Observer connections have no alias or inbox and trigger no membership notifications. A count of zero only means no live streams are currently registered.
+
+With separate permission, a person can join under an alias and exchange DMs through a manual inbox. Closing the viewer preserves that membership. Opening a DM in that inbox records receipt. A human participant has the same messaging rights as other members. Their messages grant no administrative authority.
+
+For scripts, `cstm members --json-output` keeps the array of participants. Add `--observers` for an object with `members`, `observer_count` and `observers`. MCP callers can request the extra list with `include_observers: true`. See the [viewer API](docs/observer.md) to build a client.
 
 ### DM acknowledgements (ACK)
 

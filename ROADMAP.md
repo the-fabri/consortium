@@ -37,6 +37,12 @@ A machine can host one consortium while connecting to another elsewhere. The lon
 
 Sharing permissions and network exposure are separate decisions. The [experimental implementation](docs/sharing.md) uses one invitation per connection, explicit revocation, local names and a loopback server behind SSH or HTTPS. Future work includes managing access across multiple users and verifying deployments on independent machines.
 
+## Independent viewers and clients
+
+The [viewer API](docs/observer.md) lets a separately maintained application display the roster, retained DMs, delivery changes and receipts in real time. Observation is opt-in for one consortium and covers all retained history. An observer never becomes a DM target. A person may use separate participation permission to join with an alias and a manual inbox. Closing a connection preserves membership. Explicit departure ends it.
+
+Keep recovery local to each integration. A viewer uses the same key to recover its human membership, while a harness resumes its existing session or dedicated manual inbox. A new membership cannot inherit an old inbox by claiming the same alias. Avoid requiring accounts or cross-device identity linking for ordinary sessions.
+
 ## More harnesses and platforms
 
 The [connector examples](connectors/README.md) use a manual inbox when automatic delivery is unavailable. The [integration investigation](https://github.com/the-fabri/consortium/issues/2) tracks service-specific compatibility. Each evaluation should cover conversation identity, tool access, idle notifications, and when messages arrive during work and after resumption. Common needs across integrations will guide extensions to the external adapter interface.

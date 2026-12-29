@@ -3,6 +3,7 @@
 mod ack;
 mod client;
 mod host;
+mod observe;
 mod server;
 mod sync;
 

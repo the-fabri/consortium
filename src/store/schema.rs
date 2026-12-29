@@ -4,7 +4,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use std::time::Duration;
 use uuid::Uuid;
 
-const CURRENT: i64 = 4;
+const CURRENT: i64 = 5;
 
 pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
     db.busy_timeout(Duration::from_secs(3))?;
@@ -23,13 +23,20 @@ pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
     let previous = version(&tx)?;
     if previous != CURRENT {
         // Sharing tables can also exist in the unversioned preview.
-        if previous < 3 && tx.table_exists(None, "grants")? {
+        let shared = tx.table_exists(None, "grants")?;
+        if previous < 3 && shared {
             tx.execute_batch(
                 "ALTER TABLE grants ADD COLUMN resumed_through INTEGER NOT NULL DEFAULT -1;
                  ALTER TABLE links ADD COLUMN departure_seq INTEGER NOT NULL DEFAULT 0;
                  ALTER TABLE links ADD COLUMN disconnecting INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
+        // Identify pre-sharing databases before the schema 5 grant rebuild
+        // temporarily renames the old table.
+        if previous == 0 && !shared && tx.table_exists(None, "messages")? {
+            migrate_manual_adapter(&tx)?;
+        }
+        prepare_observation(&tx, shared)?;
         if previous == 0 {
             migrate(&tx)?;
         } else {
@@ -41,6 +48,10 @@ pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
             // delivery state is evidence of a participant's acknowledgement.
             tx.execute_batch(include_str!("../schema.sql"))?;
         }
+        if shared {
+            restore_grants(&tx)?;
+        }
+        tx.execute_batch(include_str!("observation.sql"))?;
         tx.pragma_update(None, "user_version", CURRENT)?;
     }
     tx.commit()?;
@@ -50,10 +61,51 @@ pub(crate) fn initialize(db: &mut Connection) -> Result<()> {
 fn version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        matches!(version, 0 | 2 | 3 | CURRENT),
+        matches!(version, 0 | 2..=CURRENT),
         "unsupported database version {version}"
     );
     Ok(version)
+}
+
+// SQLite needs a table rebuild to extend the grant kind constraint. Keep
+// its dependent table with the old parent until both copies are complete.
+fn prepare_observation(db: &Connection, shared: bool) -> Result<()> {
+    if db.table_exists(None, "members")? {
+        db.execute_batch(
+            "ALTER TABLE members ADD COLUMN public_id TEXT;
+             ALTER TABLE members ADD COLUMN member_kind TEXT NOT NULL DEFAULT 'agent'
+                 CHECK(member_kind IN ('agent','human'));",
+        )?;
+    }
+    if shared {
+        if db.table_exists(None, "cancelled_joins")? {
+            db.execute_batch("ALTER TABLE cancelled_joins RENAME TO old_cancelled_joins;")?;
+        }
+        db.execute_batch(
+            "DROP INDEX IF EXISTS room_grants;
+             ALTER TABLE grants RENAME TO old_grants;",
+        )?;
+    }
+    Ok(())
+}
+
+fn restore_grants(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "INSERT INTO grants(id,room,kind,digest,resumed_through,created)
+         SELECT id,room,kind,digest,resumed_through,created FROM old_grants;
+         -- Deleted grants still reserve their addresses, even if none survived.
+         DELETE FROM sqlite_sequence WHERE name='grants';
+         INSERT INTO sqlite_sequence(name,seq)
+         SELECT 'grants',seq FROM sqlite_sequence WHERE name='old_grants';",
+    )?;
+    if db.table_exists(None, "old_cancelled_joins")? {
+        db.execute_batch(
+            "INSERT INTO cancelled_joins SELECT grant_id,handle FROM old_cancelled_joins;
+             DROP TABLE old_cancelled_joins;",
+        )?;
+    }
+    db.execute_batch("DROP TABLE old_grants;")?;
+    Ok(())
 }
 
 // v0.2.0 only: manual was a valid adapter name before shared/manual
@@ -89,9 +141,6 @@ fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     let old = tx.table_exists(None, "messages")?;
     let imports = tx.table_exists(None, "inbound")?;
     if old {
-        if !tx.table_exists(None, "grants")? {
-            migrate_manual_adapter(tx)?;
-        }
         tx.execute_batch(
             "DROP VIEW IF EXISTS entries;
              DROP INDEX IF EXISTS inbox;
@@ -160,6 +209,43 @@ mod tests {
         Ok(db)
     }
 
+    fn pre_observer_database() -> Result<Connection> {
+        let mut db = original_database()?;
+        initialize(&mut db)?;
+        db.execute_batch(
+            "DROP TRIGGER forget_changes;
+             DROP VIEW activity_items;
+             DROP VIEW live_observers;
+             DROP VIEW observed_rooms;
+             DROP VIEW host_members;
+             DROP TRIGGER watch_delivery;
+             DROP TRIGGER watch_ack;
+             DROP TRIGGER timeline_dm;
+             DROP TABLE observer_changes;
+             DROP TABLE observer_connections;
+             DROP TABLE room_activity;
+             DROP INDEX member_public_id;
+             ALTER TABLE members DROP COLUMN public_id;
+             ALTER TABLE members DROP COLUMN member_kind;
+             DROP TABLE cancelled_joins;
+             DROP TABLE grants;
+             CREATE TABLE grants(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room TEXT NOT NULL REFERENCES rooms ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK(kind IN ('invite','machine','manual')),
+                digest BLOB NOT NULL UNIQUE,
+                resumed_through INTEGER NOT NULL DEFAULT -1,
+                created INTEGER NOT NULL DEFAULT(unixepoch())
+             );
+             CREATE TABLE cancelled_joins(
+                grant_id INTEGER NOT NULL REFERENCES grants ON DELETE CASCADE,
+                handle TEXT NOT NULL, PRIMARY KEY(grant_id,handle)
+             );
+             PRAGMA user_version=4;",
+        )?;
+        Ok(db)
+    }
+
     #[test]
     fn retiring_a_v1_remote_before_sync_only_marks_the_old_queue_head_uncertain() -> Result<()> {
         let mut db = original_database()?;
@@ -175,6 +261,25 @@ mod tests {
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         assert_eq!(states, ["unknown", "cancelled"]);
+        Ok(())
+    }
+
+    #[test]
+    fn unversioned_shared_inbox_remains_manual_during_grant_rebuild() -> Result<()> {
+        let mut db = original_database()?;
+        db.execute_batch(
+            "CREATE TABLE grants(id INTEGER PRIMARY KEY AUTOINCREMENT,room TEXT,kind TEXT,
+                                 digest BLOB,created INTEGER);
+             CREATE TABLE links(room TEXT PRIMARY KEY,endpoint TEXT,credential TEXT);
+             INSERT INTO grants VALUES(2,'r','manual',x'0102',123);
+             UPDATE members SET harness='manual', session='manual:a' WHERE id=1;",
+        )?;
+        initialize(&mut db)?;
+        assert_eq!(crate::store::membership(&db, "manual:a")?, Some(1));
+        assert!(
+            db.prepare("SELECT 1 FROM grants WHERE id=2 AND kind='manual' AND resumed_through=-1")?
+                .exists([])?
+        );
         Ok(())
     }
 
@@ -227,9 +332,67 @@ mod tests {
     }
 
     #[test]
-    fn v3_upgrade_keeps_preparations_and_does_not_infer_ack_from_submission() -> Result<()> {
-        let mut db = original_database()?;
+    fn v4_keeps_grants_receipts_and_one_event_per_change() -> Result<()> {
+        let mut db = pre_observer_database()?;
+        db.execute_batch(
+            "INSERT INTO grants(id,room,kind,digest,resumed_through,created)
+                VALUES(4,'r','machine',x'0102',7,123),(9,'r','manual',x'03',-1,456);
+             INSERT INTO cancelled_joins VALUES(4,'retired');
+             DELETE FROM grants WHERE id=9;
+             INSERT INTO acknowledgements(recipient,uuid,acknowledged_at)
+                SELECT recipient,uuid,321 FROM messages WHERE id=9;
+             INSERT INTO members(room,alias,session,harness)
+                VALUES('r','new','@4:another','@agy');
+             INSERT INTO messages(uuid,sender,recipient,author,target,kind,body,state,created)
+                VALUES(uuid_v4(),3,1,'old','a','member.renamed','new','quiet',322),
+                      (uuid_v4(),3,2,'old','b','member.renamed','new','quiet',322),
+                      (uuid_v4(),3,1,'new','a','dm','secret','pending',322),
+                      (uuid_v4(),3,1,'new','a','dm','secret','pending',322);
+             UPDATE members SET active=0 WHERE id=3;",
+        )?;
         initialize(&mut db)?;
+        assert!(
+            db.prepare(
+                "SELECT 1 FROM grants JOIN cancelled_joins ON grant_id=id
+             WHERE id=4 AND room='r' AND kind='machine' AND digest=x'0102'
+               AND resumed_through=7 AND created=123 AND handle='retired'",
+            )?
+            .exists([])?
+        );
+        db.execute(
+            "INSERT INTO grants(room,kind,digest) VALUES('r','observer',x'04')",
+            [],
+        )?;
+        assert_eq!(db.last_insert_rowid(), 10);
+        let history = crate::store::observation::history(&db, "r", Page::default())?;
+        let items = history["items"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0]["acknowledged_at"], 321);
+        assert_eq!(items[1]["reply_to"], items[0]["id"]);
+        assert_eq!(items[2]["kind"], "member.renamed");
+        assert_eq!(items[2]["previous_alias"], "old");
+        assert_eq!(items[2]["alias"], "new");
+        assert_eq!(items[2]["member_id"], items[3]["from_id"]);
+        assert!(items[3]["from_id"].is_string());
+        assert_ne!(items[3]["id"], items[4]["id"]);
+        initialize(&mut db)?;
+        assert_eq!(
+            history,
+            crate::store::observation::history(&db, "r", Page::default())?
+        );
+        db.execute("DELETE FROM grants WHERE id=4", [])?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM cancelled_joins", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        Ok(())
+    }
+
+    #[test]
+    fn v3_upgrade_keeps_preparations_and_does_not_infer_ack_from_submission() -> Result<()> {
+        let mut db = pre_observer_database()?;
         let job = crate::store::prepare(&mut db, "codex", None)?.unwrap();
         db.execute_batch(
             "DROP VIEW correspondence;
@@ -261,8 +424,7 @@ mod tests {
 
     #[test]
     fn v2_upgrade_preserves_pauses_and_does_not_replay_in_flight_messages() -> Result<()> {
-        let mut db = original_database()?;
-        initialize(&mut db)?;
+        let mut db = pre_observer_database()?;
         db.execute_batch(
             "DROP VIEW correspondence;
              DROP TABLE acknowledgements;

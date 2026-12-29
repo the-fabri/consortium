@@ -1,7 +1,7 @@
 //! The host assigns one UUID to a message, including membership events.
 //! A SQLite row number is only meaningful inside the database that owns it.
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::{Uuid, Variant, Version};
 
 const EXPECTED: &str = "expected a UUIDv4 message ID; run inbox or history to find the current UUID (numeric IDs are no longer supported)";
@@ -71,6 +71,21 @@ pub struct Page {
 }
 
 impl Page {
+    // Queries fetch one extra item, in reverse order only for a latest page.
+    pub fn finish(self, mut items: Vec<Value>, through: Option<String>) -> Value {
+        let limit = usize::from(self.limit.unwrap_or(PAGE_SIZE));
+        let more = items.len() > limit;
+        items.truncate(limit);
+        if self.latest {
+            items.reverse();
+        }
+        let next = items
+            .last()
+            .filter(|_| more && !self.latest)
+            .map(|m| &m["id"]);
+        json!({"items":items,"next":next,"through":through})
+    }
+
     pub fn requested(self) -> bool {
         self.limit.is_some() || self.after.is_some() || self.through.is_some() || self.latest
     }

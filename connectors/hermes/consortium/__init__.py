@@ -56,6 +56,9 @@ def register(ctx):
         profile = hermes_home_key()
         identity = hashlib.sha256(f"{profile}\0{session_id}".encode()).hexdigest()
         try:
+            # Request one JSON object so the observer count reaches Hermes.
+            if args.get("action") == "members":
+                args = {"include_observers": False, **args}
             result = _call(
                 binary,
                 identity,

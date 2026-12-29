@@ -372,6 +372,12 @@ impl Route {
     pub fn execute(self, db: &mut Connection, cmd: Command) -> Result<Value> {
         let mut result = self.call(db, &cmd)?;
         match cmd {
+            Command::Members { observers: true } => {
+                ensure!(
+                    result["observers"].is_array(),
+                    "host does not support observer details"
+                );
+            }
             Command::Inbox { id: Some(id), .. } => {
                 let rows = result
                     .as_array_mut()

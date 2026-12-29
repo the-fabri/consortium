@@ -1,4 +1,7 @@
 // Two independent state directories communicate only via the loopback listener.
+#[path = "sharing/observer.rs"]
+mod observer;
+
 use serde_json::{Value, json};
 use std::{
     fs,

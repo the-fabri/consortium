@@ -307,7 +307,7 @@ fn doctor(v: &Value, s: &Style) -> String {
 }
 
 fn roster(v: &Value, members: bool, s: &Style) -> String {
-    let rows = items(v);
+    let rows = items(v.get("members").unwrap_or(v));
     let (heading, key, prefix) = if members {
         ("Members", "alias", "@")
     } else {
@@ -331,6 +331,13 @@ fn roster(v: &Value, members: bool, s: &Style) -> String {
         s.title(heading),
         s.muted(&rows.len().to_string())
     )];
+    if members && let Some(count) = v["observer_count"].as_u64() {
+        lines[0].push_str(&format!(
+            "    {}  {}",
+            s.title("Observers"),
+            s.muted(&count.to_string())
+        ));
+    }
     for row in rows {
         let name = text(&row[key]);
         let pad = " ".repeat(width.saturating_sub(name.width()));
@@ -349,6 +356,16 @@ fn roster(v: &Value, members: bool, s: &Style) -> String {
             "    {}{pad}   {detail}",
             s.accent(&format!("{prefix}{name}"))
         ));
+    }
+    if let Some(observers) = v["observers"].as_array() {
+        for observer in observers {
+            lines.push(format!(
+                "    {}   {} · connected {}",
+                s.muted("Observer"),
+                text(&observer["label"]),
+                timestamp(&observer["connected_at"])
+            ));
+        }
     }
     lines.join("\n")
 }
@@ -463,7 +480,7 @@ pub fn render(command: &Command, v: &Value) -> String {
     let mut result = match command {
         Doctor => doctor(v, &s),
         List => roster(v, false, &s),
-        Members => roster(v, true, &s),
+        Members { .. } => roster(v, true, &s),
         Inbox { .. } => messages(v, &s, "Inbox"),
         Listen { .. } => {
             if v["paused"] == true {
@@ -605,11 +622,13 @@ pub fn render(command: &Command, v: &Value) -> String {
                     .iter()
                     .map(|row| {
                         format!(
-                            "  #{}   {}   {}   {}",
+                            "  #{}   {}   {}   {}{}",
                             row["id"],
                             text(&row["name"]),
                             text(&row["kind"]),
-                            timestamp(row)
+                            timestamp(&row["created"]),
+                            row.get("label")
+                                .map_or_else(String::new, |v| format!("   {}", text(v)))
                         )
                     })
                     .collect::<Vec<_>>()

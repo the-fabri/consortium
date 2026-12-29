@@ -1,3 +1,4 @@
+pub(crate) mod observation;
 mod schema;
 pub(crate) use schema::initialize;
 
@@ -100,7 +101,7 @@ fn messages(
     ensure!(after <= end, "after is beyond through");
     let limit = page.limit.unwrap_or(PAGE_SIZE);
     let order = if page.latest { "DESC" } else { "ASC" };
-    let mut items = rows(
+    let items = rows(
         db,
         &format!(
             "SELECT payload FROM correspondence WHERE {scope}
@@ -109,19 +110,10 @@ fn messages(
         params![me, peer, after, end, limit + 1],
         project,
     )?;
-    let more = items.len() > usize::from(limit);
-    if !page.requested() && !more {
+    if !page.requested() && items.len() <= usize::from(limit) {
         return Ok(Value::Array(items));
     }
-    items.truncate(usize::from(limit));
-    if page.latest {
-        items.reverse();
-    }
-    let next = items
-        .last()
-        .filter(|_| more && !page.latest)
-        .map(|m| &m["id"]);
-    Ok(json!({"items":items,"next":next,"through":through}))
+    Ok(page.finish(items, through))
 }
 struct Member {
     id: i64,
@@ -144,6 +136,13 @@ fn find(db: &Connection, condition: &str, args: impl Params) -> Result<Member> {
     .context("no such active member")
 }
 fn event(db: &Connection, m: &Member, kind: Event, body: &str) -> Result<()> {
+    // Once per change, even when there are no other members to notify.
+    let previous = matches!(kind, Event::Renamed).then_some(&m.alias);
+    db.execute(
+        "INSERT INTO room_activity(room,uuid,kind,member,alias,previous_alias)
+         VALUES(?,uuid_v4(),?,?,?,?)",
+        params![m.group, kind.name(), m.id, body, previous],
+    )?;
     db.execute("INSERT INTO messages(uuid,sender,recipient,author,target,kind,body,state)
         SELECT uuid_v4(),?1,id,?2,alias,?3,?4,CASE WHEN EXISTS(SELECT 1 FROM preferences WHERE member=members.id AND event=?3) THEN 'pending' ELSE 'quiet' END
         FROM members WHERE active AND room=?5 AND id<>?1",params![m.id,m.alias,kind.name(),body,m.group])?;
@@ -258,10 +257,26 @@ pub fn insert_member(
     name: &str,
     alias: &str,
 ) -> Result<i64> {
+    join_host(db, sid, harness, name, alias, "agent")
+}
+
+pub(crate) fn insert_human(db: &Connection, sid: &str, name: &str, alias: &str) -> Result<i64> {
+    join_host(db, sid, "@manual", name, alias, "human")
+}
+
+fn join_host(
+    db: &Connection,
+    sid: &str,
+    harness: &str,
+    name: &str,
+    alias: &str,
+    kind: &str,
+) -> Result<i64> {
     validate(alias)?;
     db.execute(
-        "INSERT INTO members(room,alias,session,harness) VALUES(?,?,?,?)",
-        params![name, alias, sid, harness],
+        "INSERT INTO members(room,alias,session,harness,member_kind,public_id)
+         VALUES(?,?,?,?,?,uuid_v4())",
+        params![name, alias, sid, harness, kind],
     )
     .context("join failed: check consortium, current membership and alias")?;
     let me = find(db, "session=?", [sid])?;
@@ -328,11 +343,7 @@ pub(crate) fn execute_in(
                 match other {
                     Whoami => json!({"session":sid,"alias":me.alias,"consortium":me.group}),
                     Leave => leave(db, me)?,
-                    Members => list(
-                        db,
-                        "SELECT json_object('alias',alias,'harness',ltrim(harness,'@')) FROM members WHERE active AND room=? ORDER BY alias",
-                        [me.group],
-                    )?,
+                    Members { observers } => observation::roster(db, &me.group, observers)?,
                     Rename { alias } => {
                         validate(&alias)?;
                         ensure!(alias != me.alias, "unchanged alias");

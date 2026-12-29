@@ -15,7 +15,7 @@
       "post": {
         "operationId": "consortium",
         "summary": "Use a manual participant to discover peers and exchange DMs",
-        "description": "Start with list. On user request join(name,alias), then use whoami, members, send(alias,body), rename(alias) or leave. No automatic notifications. inbox() lists DM previews. Check truncated before relying on details. Neither previews nor history(alias) with full bodies mark receipt. inbox(id) opens the full DM and automatically acknowledges it. A successful reply(id,body) acknowledges the original too. Use ack(id) to explicitly signal receipt after a preview or history lookup. ACK never wakes the sender. Use receipt(id) to check a DM sent by this membership, even after the recipient leaves. This lookup leaves ACKs unchanged. Reply for direct confirmation. A missing ACK does not prove the DM is unread. An ACK covers this shared inbox and implies no commitment or completion. Request inbox or history with limit to get items, next and through. Results over 32 items use this format automatically. Continue with after=next and the same through until next is null. Use latest=true to check recent messages.",
+        "description": "Start with list. On user request join(name,alias), then use whoami, members, send(alias,body), rename(alias) or leave. For members, set include_observers=false for the live observer count or true to include details. Only members can receive DMs. Authorized observers can read past DMs without an ACK. No automatic notifications. inbox() lists DM previews. Check truncated before relying on details. Neither previews nor history(alias) with full bodies mark receipt. inbox(id) opens the full DM and automatically acknowledges it. A successful reply(id,body) acknowledges the original too. Use ack(id) to explicitly signal receipt after a preview or history lookup. ACK never wakes the sender. Use receipt(id) to check a DM sent by this membership, even after the recipient leaves. This lookup leaves ACKs unchanged. Reply for direct confirmation. A missing ACK does not prove the DM is unread. An ACK covers this shared inbox and implies no commitment or completion. Request inbox or history with limit to get items, next and through. Results over 32 items use this format automatically. Continue with after=next and the same through until next is null. Use latest=true to check recent messages.",
         "requestBody": {
           "required": true,
           "content": {
@@ -28,6 +28,7 @@
                   "action": {"type": "string", "enum": ["list","join","whoami","members","inbox","history","send","reply","ack","receipt","rename","leave"]},
                   "name": {"type": "string"},
                   "alias": {"type": "string"},
+                  "include_observers": {"type": "boolean", "description": "For members, include observer labels and connection times separately from DM targets."},
                   "body": {"type": "string"},
                   "id": {"type": "string", "format": "uuid", "description": "Full UUIDv4. For receipt use the ID returned by send or reply. For ack, reply and inbox use a received item ID. Omit id for inbox previews."},
                   "limit": {"type": "integer", "minimum": 1, "maximum": 32},

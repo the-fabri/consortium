@@ -60,8 +60,12 @@ enum Command {
     Remove { name: String, alias: String },
     /// Change your alias
     Rename { alias: String },
-    /// List participating sessions by alias and harness
-    Members,
+    /// List participants and count live observers
+    Members {
+        /// Include observer labels and connection times in a separate list
+        #[arg(long)]
+        observers: bool,
+    },
     /// Show current session and membership
     Whoami,
     /// Queue a direct message to an alias
@@ -150,15 +154,24 @@ enum Command {
         #[arg(long)]
         credential: Option<PathBuf>,
     },
-    /// Create a single-use machine invitation or a manual inbox credential
+    /// Issue a machine invitation, manual inbox key or viewer key
     Share {
         name: String,
         /// Write the secret to a new private file
         #[arg(long)]
         out: PathBuf,
         /// Issue a reusable credential for one shared manual inbox
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["observer", "participate"])]
         manual: bool,
+        /// Allow live observation and full history, including past DMs
+        #[arg(long)]
+        observer: bool,
+        /// Allow one human participant with a manual inbox
+        #[arg(long)]
+        participate: bool,
+        /// Public name for this observer in members --observers
+        #[arg(long, requires = "observer")]
+        label: Option<String>,
     },
     /// List grants without revealing credentials
     Shares,
@@ -323,7 +336,23 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Install => install()?,
         Command::Mcp { bind, credential } => return mcp::serve(bind, credential),
         Command::Serve { listen } => return remote::serve(listen, cli.json_output).await,
-        Command::Share { name, out, manual } => remote::share(&name, &out, manual)?,
+        Command::Share {
+            name,
+            out,
+            manual,
+            observer,
+            participate,
+            label,
+        } => {
+            let kind = match (observer, participate) {
+                (true, true) => "observer+human",
+                (true, false) => "observer",
+                (false, true) => "human",
+                (false, false) if manual => "manual",
+                _ => "invite",
+            };
+            remote::share(&name, &out, kind, label.as_deref())?
+        }
         Command::Shares => remote::shares()?,
         Command::Revoke { name, id } => remote::revoke(&name, Some(id))?,
         Command::Unshare { name } => remote::revoke(&name, None)?,
@@ -397,6 +426,11 @@ fn print_result(command: &Command, json_output: bool, result: Value) -> Result<(
             },
             false,
         ) => serde_json::to_string_pretty(&result)?,
+        // Preserve the original array for scripts. With --observers, both
+        // lists are named so an observer can never become a DM target.
+        (Command::Members { observers: false }, true) if result["members"].is_array() => {
+            result["members"].to_string()
+        }
         (Command::Hook { .. }, _) | (_, true) => result.to_string(),
         (command, false) => output::render(command, &result),
     };

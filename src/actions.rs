@@ -15,6 +15,16 @@ pub enum Access {
     Manual,
 }
 
+/// Clients that predate include_observers consume an array. Extract that
+/// array only when they omitted the flag. MCP can still send the count in
+/// a separate block. Explicit false requests one object without labels.
+pub fn legacy_members(args: &Value, result: &mut Value) -> Option<Value> {
+    if args["action"] == "members" && args.get("include_observers").is_none() {
+        return result.as_object_mut()?.remove("members");
+    }
+    None
+}
+
 pub fn parse(a: &Value, access: Access) -> Result<Command> {
     let field = |key: &str| {
         a[key]
@@ -33,7 +43,12 @@ pub fn parse(a: &Value, access: Access) -> Result<Command> {
             alias: field("alias")?,
         },
         "whoami" => Command::Whoami,
-        "members" => Command::Members,
+        "members" => Command::Members {
+            observers: match a.get("include_observers") {
+                None => false,
+                Some(v) => v.as_bool().context("expected include_observers boolean")?,
+            },
+        },
         "inbox" => Command::Inbox {
             id: message::optional(&a["id"])?,
             page: message::Page::parse(a)?,
@@ -83,7 +98,7 @@ pub fn encode(cmd: &Command) -> Result<Value> {
     Ok(match cmd {
         Join { alias, .. } => json!({"action":"join","alias":alias}),
         Whoami => json!({"action":"whoami"}),
-        Members => json!({"action":"members"}),
+        Members { observers } => json!({"action":"members","include_observers":observers}),
         Inbox { id, page } => {
             json!({"action":"inbox","id":id,"limit":page.limit,"after":page.after,"through":page.through,"latest":page.latest})
         }

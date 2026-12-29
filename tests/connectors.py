@@ -189,7 +189,7 @@ def check(url):
     assert fields["action"] == schema["action"]
     assert {"ack", "receipt"} <= set(schema["action"]["enum"])
     assert fields["id"] == schema["id"]
-    for key in ("limit", "after", "through", "latest"):
+    for key in ("limit", "after", "through", "latest", "include_observers"):
         assert fields[key] == schema[key]
     assert schema["id"]["type"] == "string" and schema["id"]["format"] == "uuid"
 
@@ -197,6 +197,14 @@ def check(url):
         return post(route, "Bearer " + muse.read_text().strip(), args)
 
     api(action="join", name="demo", alias="muse")
+    targets = api(action="members")
+    assert isinstance(targets, list)
+    assert api(action="members", include_observers=False) == {
+        "members": targets, "observer_count": 0
+    }
+    assert api(action="members", include_observers=True) == {
+        "members": targets, "observer_count": 0, "observers": []
+    }
     post(route, "Bearer " + muse.read_text().strip(), {"action": "events"}, status=400)
     assert post(path, header, tool(action="events"))["result"]["isError"]
     body = "한" * 119 + "🚀" + "ending"
@@ -310,6 +318,8 @@ def check(url):
 
     for sid in ("first", "second"):
         assert hermes(sid, action="join", name="demo", alias=sid)["alias"] == sid
+    assert hermes("first", action="members") == api(action="members", include_observers=False)
+    assert hermes("first", action="members", include_observers=True)["observers"] == []
     hermes_body = "only\u2028for\u2029second"
     api(action="send", alias="second", body=hermes_body)
     assert not any(

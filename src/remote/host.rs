@@ -8,7 +8,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, io::Write, path::Path};
 
-pub fn share(name: &str, out: &Path, manual: bool) -> Result<Value> {
+pub fn share(name: &str, out: &Path, kind: &str, label: Option<&str>) -> Result<Value> {
+    if let Some(label) = label {
+        ensure!(
+            !label.trim().is_empty() && label.len() <= 128 && !label.chars().any(char::is_control),
+            "expected a public observer label of 1-128 bytes"
+        );
+    }
     let mut db = store::open()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let local: bool = tx.query_row(
@@ -19,10 +25,9 @@ pub fn share(name: &str, out: &Path, manual: bool) -> Result<Value> {
     )?;
     ensure!(local, "expected a local consortium");
     let key = random_key()?;
-    let kind = if manual { "manual" } else { "invite" };
     tx.execute(
-        "INSERT INTO grants(room,kind,digest) VALUES(?,?,?)",
-        params![name, kind, &Sha256::digest(&key)[..]],
+        "INSERT INTO grants(room,kind,digest,label) VALUES(?,?,?,?)",
+        params![name, kind, &Sha256::digest(&key)[..], label],
     )?;
     let id = tx.last_insert_rowid();
     let mut options = OpenOptions::new();
@@ -47,7 +52,8 @@ pub fn share(name: &str, out: &Path, manual: bool) -> Result<Value> {
 pub fn shares() -> Result<Value> {
     store::list(
         &store::open()?,
-        "SELECT json_object('name',room,'id',id,'kind',kind,'created',created) FROM grants ORDER BY room,id",
+        "SELECT json_patch(json_object('name',room,'id',id,'kind',kind,'created',created),
+                           json_object('label',label)) FROM grants ORDER BY room,id",
         [],
     )
 }
@@ -106,6 +112,14 @@ pub(super) fn authenticate(db: &Connection, key: &str) -> Result<Option<Grant>> 
 }
 
 impl Grant {
+    pub fn can_observe(&self) -> bool {
+        matches!(self.kind.as_str(), "observer" | "observer+human")
+    }
+
+    pub fn can_participate(&self) -> bool {
+        matches!(self.kind.as_str(), "human" | "observer+human")
+    }
+
     // Distinct from a native harness session, even if both devices have
     // identical IDs. The host's local workers never claim an @harness job.
     pub fn address(&self, handle: &str) -> String {
@@ -237,6 +251,9 @@ impl Grant {
                 let command = actions::parse(&args, actions::Access::Participant)?;
                 let ack_id = ack::target(&command);
                 let mut result = self.participant(db, handle, h, command)?;
+                if let Some(members) = actions::legacy_members(&args, &mut result) {
+                    return Ok(members);
+                }
                 if let Some(id) = ack_id {
                     let member = store::membership(db, &self.address(handle))?
                         .context("no such participant")?;
@@ -255,6 +272,60 @@ impl Grant {
     pub fn manual(&self, db: &Transaction<'_>, cmd: Command) -> Result<Value> {
         ensure!(self.kind == "manual", "manual credential required");
         self.participant(db, "manual", "manual", cmd)
+    }
+
+    // A viewer acts only for its grant's one manual inbox. The public ID is
+    // a precondition, never a way to choose another participant. A stale tab
+    // must not send, acknowledge or leave on behalf of a later membership.
+    pub fn participate(&self, db: &Transaction<'_>, req: &Value) -> Result<Value> {
+        ensure!(self.can_participate(), "participation not granted");
+        let address = self.address("human");
+        if req["action"] == "join" {
+            ensure!(
+                req.get("name").is_none() || req["name"] == self.room,
+                "unknown consortium"
+            );
+            let alias = req["alias"].as_str().context("expected alias")?;
+            store::insert_human(db, &address, &self.room, alias)?;
+        }
+        let current = db
+            .query_row(
+                "SELECT public_id,alias FROM members
+                 WHERE session=? AND room=? AND active AND member_kind='human'",
+                params![address, self.room],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let (member, alias) = current.unzip();
+        if matches!(req["action"].as_str(), Some("whoami" | "join")) {
+            return Ok(json!({"consortium":self.room,"alias":alias,"member_id":member}));
+        }
+        let cmd = actions::parse(req, actions::Access::Manual)?;
+        let id = req["member_id"]
+            .as_str()
+            .context("expected member_id from whoami")?;
+        ensure!(
+            member.as_deref() == Some(id),
+            "membership changed; check whoami"
+        );
+        if let Command::Members { observers } = cmd {
+            return store::observation::recipients(db, &self.room, observers);
+        }
+        // A draft can outlive a rename or a leave/rejoin. Bind the selection
+        // to the alias and the membership in the same transaction as the send.
+        if let Command::Send { alias, .. } = &cmd {
+            let target = req["to_id"]
+                .as_str()
+                .context("expected to_id from members")?;
+            let current: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM members
+                 WHERE public_id=? AND room=? AND alias=? AND active)",
+                params![target, self.room, alias],
+                |row| row.get(0),
+            )?;
+            ensure!(current, "recipient changed; select a current member");
+        }
+        self.participant(db, "human", "manual", cmd)
     }
 
     // Both MCP transports commit only a successful tool call. Discovery,
