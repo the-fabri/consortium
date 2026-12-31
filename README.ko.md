@@ -33,7 +33,7 @@ brew install the-fabri/tap/cstm
 **[cargo-binstall](https://github.com/cargo-bins/cargo-binstall) · macOS, Linux, Windows**
 
 ```sh
-cargo binstall --git https://github.com/the-fabri/cstm.git cstm
+cargo binstall cstm
 ```
 
 <details>
