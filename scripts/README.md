@@ -11,3 +11,17 @@ Run [Package cstm](../.github/workflows/package.yml) manually on the commit you 
 5. Verify that the release notes, tag, archives and checksums agree. Update the READMEs when installation commands or supported platforms change.
 
 To test a single archive locally, run `cargo build --release --locked`, then `python3 scripts/package.py TARGET` with the host triple from `rustc -vV`. Use Python 3.12 or later. The archive goes into `target/dist/`. Assemble only archives from the same run.
+
+## Publishing updates to crates.io
+
+After the first manual publication, add the GitHub team with
+`cargo owner --add github:the-fabri:maintainers cstm` and check `cargo owner --list cstm`.
+Keep at least one individual owner. Configure the GitHub environment `crates-io`
+for release tags and register `the-fabri/cstm`, workflow `crates-io.yml`, and
+environment `crates-io` as a trusted publisher in the crate settings.
+
+For subsequent releases, verify the published GitHub assets first. Run
+`gh workflow run crates-io.yml --repo the-fabri/cstm --ref vX.Y.Z` on the matching
+release tag. The tag must contain the workflow. Check the publish job for success,
+then verify `cargo binstall cstm` in a clean environment. A published crate
+version cannot be overwritten.

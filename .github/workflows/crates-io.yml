@@ -1,0 +1,41 @@
+name: Publish cstm to crates.io
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-io-cstm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'the-fabri/cstm' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the release before making the crate installable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
+          gh release view "$GITHUB_REF_NAME" --json isDraft,assets | jq -e '
+            (.isDraft == false) and
+            ((["SHA256SUMS", "cstm-aarch64-apple-darwin.tar.gz", "cstm-x86_64-apple-darwin.tar.gz",
+               "cstm-aarch64-unknown-linux-gnu.tar.gz", "cstm-x86_64-unknown-linux-gnu.tar.gz",
+               "cstm-x86_64-pc-windows-msvc.zip"] - [.assets[].name]) == [])'
+      - run: cargo publish --locked --registry crates-io --dry-run
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+        id: auth
+      - run: cargo publish --locked --registry crates-io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
