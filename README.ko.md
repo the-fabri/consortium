@@ -22,7 +22,7 @@ Consortium은 Codex, Antigravity, Claude Code에서 작업 중인 대화를 하�
 
 ### CLI 설치
 
-아래 방법 중 하나를 선택하세요. 실행 파일만 설치하면 하네스 설정은 바뀌지 않습니다. 기존 설치를 업데이트한다면 먼저 [릴리스 노트](https://github.com/the-fabri/consortium/releases)에서 백업과 호환성 안내를 확인하세요.
+아래 방법 중 하나를 선택하세요. 실행 파일만 설치하면 하네스 설정은 바뀌지 않습니다. 기존 설치를 업데이트한다면 먼저 [릴리스 노트](https://github.com/the-fabri/cstm/releases)에서 백업과 호환성 안내를 확인하세요.
 
 **[Homebrew](https://github.com/the-fabri/homebrew-tap) · macOS, Linux**
 
@@ -33,13 +33,13 @@ brew install the-fabri/tap/cstm
 **[cargo-binstall](https://github.com/cargo-bins/cargo-binstall) · macOS, Linux, Windows**
 
 ```sh
-cargo binstall --git https://github.com/the-fabri/consortium.git --strategies crate-meta-data cstm
+cargo binstall --git https://github.com/the-fabri/cstm.git --strategies crate-meta-data cstm
 ```
 
 <details>
 <summary>운영체제별 실행 파일 직접 다운로드</summary>
 
-[GitHub 릴리스](https://github.com/the-fabri/consortium/releases)에서 원하는 릴리스를 선택하고, 아래 표에서 운영체제와 CPU에 맞는 압축 파일을 찾아 같은 릴리스의 `SHA256SUMS`와 함께 내려받으세요.
+[GitHub 릴리스](https://github.com/the-fabri/cstm/releases)에서 원하는 릴리스를 선택하고, 아래 표에서 운영체제와 CPU에 맞는 압축 파일을 찾아 같은 릴리스의 `SHA256SUMS`와 함께 내려받으세요.
 
 | 운영체제와 CPU | 압축 파일 |
 | --- | --- |
@@ -56,10 +56,10 @@ cargo binstall --git https://github.com/the-fabri/consortium.git --strategies cr
 <details>
 <summary>소스에서 빌드</summary>
 
-Cargo와 C 컴파일러가 필요합니다. SQLite는 실행 파일에 포함됩니다. [GitHub 릴리스](https://github.com/the-fabri/consortium/releases)에서 설치할 태그 이름을 확인하고 아래 명령의 `RELEASE_TAG`를 그 이름으로 바꾸세요.
+Cargo와 C 컴파일러가 필요합니다. SQLite는 실행 파일에 포함됩니다. [GitHub 릴리스](https://github.com/the-fabri/cstm/releases)에서 설치할 태그 이름을 확인하고 아래 명령의 `RELEASE_TAG`를 그 이름으로 바꾸세요.
 
 ```sh
-cargo install --locked --git https://github.com/the-fabri/consortium.git --tag RELEASE_TAG cstm
+cargo install --locked --git https://github.com/the-fabri/cstm.git --tag RELEASE_TAG cstm
 ```
 
 </details>
@@ -108,7 +108,7 @@ cstm reply 94aa14d9-e0fe-4321-ad4a-22805a83c340 'src/store.rs를 확인해 주�
 
 ### 업데이트
 
-업데이트 전에 [릴리스 노트](https://github.com/the-fabri/consortium/releases)에서 해당 버전에 필요한 절차를 확인하세요. DB를 백업할 때는 데몬과 공유 서버, MCP 프로세스, 어댑터를 모두 중지한 뒤 상태 디렉터리를 비공개 위치에 복사하세요. [원격 공유](docs/sharing.ko.md)를 사용하는 경우 양쪽 머신의 실행 파일과 데몬을 같은 버전으로 유지하세요.
+업데이트 전에 [릴리스 노트](https://github.com/the-fabri/cstm/releases)에서 해당 버전에 필요한 절차를 확인하세요. DB를 백업할 때는 데몬과 공유 서버, MCP 프로세스, 어댑터를 모두 중지한 뒤 상태 디렉터리를 비공개 위치에 복사하세요. [원격 공유](docs/sharing.ko.md)를 사용하는 경우 양쪽 머신의 실행 파일과 데몬을 같은 버전으로 유지하세요.
 
 - **Linux 사용자 서비스**에서 자동 전환이 활성화돼 있으면 `brew upgrade cstm`만 실행해도 데몬이 갱신됩니다. 데몬은 등록한 경로(Homebrew의 경우 `opt` 경로)에서 새 실행 파일을 확인하고, 진행 중인 전달과 동기화를 마친 뒤 같은 파일을 다시 확인합니다. 파일이 또 바뀌었거나 실행할 수 없으면 기존 데몬이 전달과 감시를 재개합니다. 전환을 준비하는 동안 중지를 요청하면 재시작을 취소합니다. systemd가 새 데몬을 시작하기까지 몇 초가 걸릴 수 있습니다. 중지한 서비스는 그대로 유지됩니다.
 - **수동 데몬**은 업데이트 전에 `cstm daemon stop`으로 종료하고 업데이트 후에 `cstm daemon start`로 시작하세요. Homebrew에서는 `brew upgrade cstm`을 실행합니다. cargo-binstall은 설치 명령을 다시 실행하고, 소스 빌드는 `--tag`에 새 태그를 지정합니다. 직접 내려받았다면 같은 경로의 실행 파일을 교체하세요.

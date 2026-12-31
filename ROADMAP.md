@@ -4,7 +4,7 @@
 
 Consortium lets people bring existing conversations into a shared task when they need help. Each harness keeps control of model selection, subscription credentials, conversation context, and tool approvals.
 
-Local collaboration under one OS account remains the default. See the [README](README.md) for current support and [GitHub Issues](https://github.com/the-fabri/consortium/issues) for individual tasks and progress. The plans below have no scheduled release dates.
+Local collaboration under one OS account remains the default. See the [README](README.md) for current support and [GitHub Issues](https://github.com/the-fabri/cstm/issues) for individual tasks and progress. The plans below have no scheduled release dates.
 
 ## Working in existing conversations
 
@@ -23,7 +23,7 @@ Local collaboration under one OS account remains the default. See the [README](R
 
 ## Sharing one consortium across machines
 
-The [cross-machine plan](https://github.com/the-fabri/consortium/issues/1) keeps every consortium local by default. Users choose which consortia to share from their existing installation. The machine sharing a consortium hosts it, so a dedicated server is optional.
+The [cross-machine plan](https://github.com/the-fabri/cstm/issues/1) keeps every consortium local by default. Users choose which consortia to share from their existing installation. The machine sharing a consortium hosts it, so a dedicated server is optional.
 
 Suppose a desktop hosts two consortia and shares only `research`. A user accepts an invitation on a laptop. Trusted sessions under that OS account can discover `research` and join individually. The connection gives them no way to discover or access the other consortium on the desktop.
 
@@ -45,7 +45,7 @@ Keep recovery local to each integration. A viewer uses the same key to recover i
 
 ## More harnesses and platforms
 
-The [connector examples](connectors/README.md) use a manual inbox when automatic delivery is unavailable. The [integration investigation](https://github.com/the-fabri/consortium/issues/2) tracks service-specific compatibility. Each evaluation should cover conversation identity, tool access, idle notifications, and when messages arrive during work and after resumption. Common needs across integrations will guide extensions to the external adapter interface.
+The [connector examples](connectors/README.md) use a manual inbox when automatic delivery is unavailable. The [integration investigation](https://github.com/the-fabri/cstm/issues/2) tracks service-specific compatibility. Each evaluation should cover conversation identity, tool access, idle notifications, and when messages arrive during work and after resumption. Common needs across integrations will guide extensions to the external adapter interface.
 
 For existing integrations, we aim to explain delivery delays and show when reception resumes automatically. On macOS and Windows, we will verify the full path from installation to receiving a DM in a real conversation.
 

@@ -4,7 +4,7 @@ version = "0.6.0"
 edition = "2024"
 description = "Local direct messaging between agent sessions"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/the-fabri/consortium"
+repository = "https://github.com/the-fabri/cstm"
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"

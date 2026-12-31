@@ -26,7 +26,7 @@ For local rooms, Antigravity and Claude Code use hooks independently of the Code
 
 ### Install the CLI
 
-Choose one installation method. Installing the binary leaves your agent settings unchanged. Before upgrading, check the [release notes](https://github.com/the-fabri/consortium/releases) for backup and compatibility instructions.
+Choose one installation method. Installing the binary leaves your agent settings unchanged. Before upgrading, check the [release notes](https://github.com/the-fabri/cstm/releases) for backup and compatibility instructions.
 
 **[Homebrew](https://github.com/the-fabri/homebrew-tap) · macOS and Linux**
 
@@ -37,13 +37,13 @@ brew install the-fabri/tap/cstm
 **[cargo-binstall](https://github.com/cargo-bins/cargo-binstall) · macOS, Linux and Windows**
 
 ```sh
-cargo binstall --git https://github.com/the-fabri/consortium.git --strategies crate-meta-data cstm
+cargo binstall --git https://github.com/the-fabri/cstm.git --strategies crate-meta-data cstm
 ```
 
 <details>
 <summary>Download a prebuilt binary</summary>
 
-Choose a release on [GitHub Releases](https://github.com/the-fabri/consortium/releases). Download the archive for your platform and the `SHA256SUMS` file from that same release.
+Choose a release on [GitHub Releases](https://github.com/the-fabri/cstm/releases). Download the archive for your platform and the `SHA256SUMS` file from that same release.
 
 | Platform | Archive |
 | --- | --- |
@@ -60,10 +60,10 @@ Compare the archive's SHA-256 digest with `SHA256SUMS` using `shasum -a 256`, `s
 <details>
 <summary>Build from source</summary>
 
-You need Cargo and a C compiler. SQLite is bundled. Replace `RELEASE_TAG` with the tag of your chosen release from [GitHub Releases](https://github.com/the-fabri/consortium/releases).
+You need Cargo and a C compiler. SQLite is bundled. Replace `RELEASE_TAG` with the tag of your chosen release from [GitHub Releases](https://github.com/the-fabri/cstm/releases).
 
 ```sh
-cargo install --locked --git https://github.com/the-fabri/consortium.git --tag RELEASE_TAG cstm
+cargo install --locked --git https://github.com/the-fabri/cstm.git --tag RELEASE_TAG cstm
 ```
 
 </details>
@@ -276,7 +276,7 @@ Codex and the Antigravity listener recheck the original membership after connect
 
 ### Updating
 
-Check the [release notes](https://github.com/the-fabri/consortium/releases) before updating. To back up the database, stop workers, sharing servers, MCP processes and adapters, then copy the state directory to a private location. For [shared connections](docs/sharing.md), keep the CLI and workers on both machines at the same version.
+Check the [release notes](https://github.com/the-fabri/cstm/releases) before updating. To back up the database, stop workers, sharing servers, MCP processes and adapters, then copy the state directory to a private location. For [shared connections](docs/sharing.md), keep the CLI and workers on both machines at the same version.
 
 - **Linux user service.** With automatic updates enabled, `brew upgrade cstm` also refreshes the running worker. The worker checks the replacement at its registered path (Homebrew's `opt` path) before and after finishing active deliveries and syncs. If the file changes again or fails the final check, the worker resumes delivery and keeps watching. A stop request during this transition cancels the restart. Allow a few seconds for systemd to start the new binary. A stopped service stays stopped.
 - **Manual worker.** Run `cstm daemon stop` before updating and `cstm daemon start` afterwards. Run `brew upgrade cstm`, repeat the cargo-binstall command, or replace the download at the same path. For a source build, change `--tag` to the new release tag.
